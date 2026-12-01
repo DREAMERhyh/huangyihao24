@@ -33,7 +33,8 @@ int task_num = 0;
 
 static void init_jmptab(void)
 {
-    volatile long (*(*jmptab))() = (volatile long (*(*))())KERNEL_JMPTAB_BASE;
+    typedef long (*jmptab_entry_t)();
+    jmptab_entry_t volatile *jmptab = (jmptab_entry_t volatile *)KERNEL_JMPTAB_BASE;
 
     jmptab[CONSOLE_PUTSTR]  = (long (*)())port_write;
     jmptab[CONSOLE_PUTCHAR] = (long (*)())port_write_ch;

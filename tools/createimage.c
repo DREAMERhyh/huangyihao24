@@ -40,7 +40,7 @@ static task_info_t taskinfo[TASK_MAXNUM];
  *   0x1f0 : AppInfo 起始字节偏移（4 字节）
  *   0x1f4 : apps 区起始字节偏移（4 字节，= kernel.img 的总字节数）
  *   0x1f8 : 用户程序数目（2 字节）
- *   0x1fc : 内核扇区数（2 字节，bootblock 用 lh 读，官方推荐约定保持不变）
+ *   0x1fc : 内核扇区数（2 字节无符号半字）
  *   0x1fe : 签名 0x55 0xaa（2 字节）
  */
 #define IMG_APPINFO_OFF_LOC 0x1f0
@@ -139,10 +139,17 @@ static void create_image(int nfiles, char *files[])
     uint32_t mem_bytes[TASK_MAXNUM + 2];
     uint64_t entry_addr[TASK_MAXNUM + 2];
 
+    if (tasknum > TASK_MAXNUM)
+        error("image has %d apps, at most %d fit in AppInfo\n", tasknum,
+              TASK_MAXNUM);
+
     /* 预扫描一遍文件，得到每个文件实际会写进镜像的字节数 */
     for (int fidx = 0; fidx < nfiles; ++fidx)
         used_bytes[fidx] = scan_elf(files[fidx], &entry_addr[fidx],
                                     &mem_bytes[fidx]);
+    if (used_bytes[0] > IMG_APPINFO_OFF_LOC)
+        error("bootblock (%u bytes) overlaps image metadata at offset 0x%x\n",
+              used_bytes[0], IMG_APPINFO_OFF_LOC);
 
     /* ---- 任务5 双镜像布局：镜像内部按【字节】紧密排列（不补到扇区） ----
      *
@@ -208,10 +215,6 @@ static void create_image(int nfiles, char *files[])
         write_segment(phdr, fp, img, &phyaddr);
     }
     fclose(fp);
-    if (phyaddr > SECTOR_SIZE) {
-        error("bootblock (%d bytes) exceeds one sector (%d bytes)\n",
-              phyaddr, SECTOR_SIZE);
-    }
     write_padding(img, &phyaddr, SECTOR_SIZE);
 
     /* 字节 512..：内核（不补） */
@@ -377,7 +380,7 @@ static void write_img_info(uint32_t appinfo_off, uint32_t apps_off,
      *   0x1f0 (4字节) : AppInfo 起始字节偏移
      *   0x1f4 (4字节) : apps 区起始字节偏移
      *   0x1f8 (2字节) : 用户程序数目
-     *   0x1fc (2字节) : 内核扇区数（bootblock 用 lh 读，官方推荐约定）
+     *   0x1fc (2字节) : 内核扇区数（无符号半字）
      *   0x1fe (2字节) : 签名 0x55 0xaa
      * 小端写入；4 字节字段拆成 4 次 fputc。 */
     fseek(img, IMG_APPINFO_OFF_LOC, SEEK_SET);
