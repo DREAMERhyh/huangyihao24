@@ -401,6 +401,15 @@ pid_t do_pthread_create(void (*entry)(void *, void *),
         return 0;
 
     FINE_LOCK(&sched_lock);
+    /* taskset 可以在本线程仍执行时改掩码。先在允许的核上恢复执行，
+     * 再在那里创建并发布子线程，两者始终在同一核运行。 */
+    uint64_t cpu_bit = 1UL << get_current_cpu_id();
+    while (!(current_running->cpu_mask & cpu_bit)) {
+        FINE_UNLOCK(&sched_lock);
+        do_scheduler();
+        FINE_LOCK(&sched_lock);
+        cpu_bit = 1UL << get_current_cpu_id();
+    }
 
     /* 锁内再找主线程：另一核可能刚好把主 PCB 复用走。 */
     pcb_t *main_task = find_pcb_by_pid(current_running->pid);
@@ -451,7 +460,7 @@ pid_t do_pthread_create(void (*entry)(void *, void *),
     task->status = TASK_READY;
     /* 线程钉在创建者所在核：同一进程的线程不会同时在两个核上跑，
      * 页表/TLB 修改只需本地 flush。 */
-    task->cpu_mask = 1UL << get_current_cpu_id();
+    task->cpu_mask = cpu_bit;
     task->cursor_x = 0;
     task->cursor_y = 0;
     task->wakeup_time = 0;
@@ -475,7 +484,7 @@ pid_t do_pthread_create(void (*entry)(void *, void *),
      * 否则它们会留在旧核上。 */
     for (int i = 0; i < NUM_MAX_TASK; ++i)
         if (pcb[i].name[0] != '\0' && pcb[i].pid == main_task->pid)
-            pcb[i].cpu_mask = 1UL << get_current_cpu_id();
+            pcb[i].cpu_mask = cpu_bit;
     main_task->thread_count++;
     list_add_tail(&task->list, &ready_queue);
 
