@@ -19,14 +19,13 @@
  *   线程栈：0xe00000000 起，每线程一页
  *   共享内存：0x100000000 起，内核动态找空页 */
 #define USER_STACK_ADDR   0xf00010000lu
-#define USER_STACK_PAGES  8
 #define THREAD_STACK_BASE 0xe00000000lu
 #define THREAD_STACK_STEP 0x2000lu
 #define SHM_VA_BASE       0x100000000lu
 #define SHM_VA_END        0x100100000lu
 
-/* 人为限制"可换出的用户页"数量，超过就触发 FIFO 换页。
- * 128 页 = 512KB，足够普通测试；swap 测试会访问超过这个数量的页。 */
+/* 每个进程的常驻可换出页上限，超过就触发 FIFO 换页。
+ * 6 页用于在 p4_mix 中用少量访问触发换页。 */
 #define USER_PAGE_LIMIT   6
 #define SWAP_START_SECTOR 0x10000u   /* 32MB 处开始；镜像在 Makefile 里 pad 到 64MB */
 #define SWAP_MAX_PAGES    8192u      /* 32MB swap 区 */
