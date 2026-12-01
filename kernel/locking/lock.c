@@ -269,7 +269,6 @@ void init_barriers(void)
         spin_lock_init(&barriers[i].lock);
         list_init(&barriers[i].wait_list);
         barriers[i].goal = 0;
-        barriers[i].arrived = 0;
         barriers[i].key = KEY_UNUSED;
     }
 }
@@ -299,7 +298,6 @@ int do_barrier_init(int key, int goal)
             spin_lock_init(&barriers[i].lock);
             list_init(&barriers[i].wait_list);
             barriers[i].goal = goal;
-            barriers[i].arrived = 0;
             barriers[i].key = key;
             ret = i;   // 屏障槽位分配成功
             goto out;
@@ -322,9 +320,7 @@ void do_barrier_wait(int bar_idx)
 
     uint64_t sstatus = irq_save();
 
-    /* 任务5：细粒度版两把域锁同时圈住"判 arrived（sync 数据）+ 挂队
-     *   （sched 数据）"——两件事之间不能松锁，否则最后一人可能在我们
-     *   还没挂上时数满人数，把"还没睡的人"当"到齐"放行（丢唤醒）。 */
+    /* 人数判断与挂队/放行共用同一个临界区。 */
     FINE_LOCK(&sync_lock);
     FINE_LOCK(&sched_lock);
 
@@ -336,25 +332,21 @@ void do_barrier_wait(int bar_idx)
         do_exit();
     }
 
-    /* 到达计数 +1；凑满 goal 的"最后一人"不睡，由它放行所有人：
-     *   · 清零 arrived，为下一轮做准备（测试是 10 轮循环）；
-     *   · 把等待队列上的进程全部唤醒。
-     * 于是三个 test_barrier 打印的循环计数必然是"一起增长"的。 */
-    b->arrived++;
-    if (b->arrived == b->goal) {
-        b->arrived = 0;
-        while (!list_empty(&b->wait_list))
-            do_unblock(b->wait_list.next);
-        FINE_UNLOCK(&sched_lock);
-        FINE_UNLOCK(&sync_lock);
-        irq_restore(sstatus);
+    /* kill 会从等待队列摘掉任务；这里只统计还在等的任务和本次调用者。 */
+    int arrived = 1;
+    for (list_node_t *node = b->wait_list.next; node != &b->wait_list;
+         node = node->next)
+        ++arrived;
+    if (arrived < b->goal) {
+        block_on_queue(&b->wait_list, sstatus);
         return;
     }
 
-    /* 还没凑齐：挂到等待队列上睡，被最后一人唤醒后直接返回
-     * （计数已被清好，本进程下一轮重新计数）。
-     * block_on_queue 内部按序放掉两把锁、恢复中断后才让出。 */
-    block_on_queue(&b->wait_list, sstatus);
+    while (!list_empty(&b->wait_list))
+        do_unblock(b->wait_list.next);
+    FINE_UNLOCK(&sched_lock);
+    FINE_UNLOCK(&sync_lock);
+    irq_restore(sstatus);
 }
 
 void do_barrier_destroy(int bar_idx)
@@ -373,7 +365,6 @@ void do_barrier_destroy(int bar_idx)
 
     while (!list_empty(&b->wait_list))
         do_unblock(b->wait_list.next);
-    b->arrived = 0;
     b->goal = 0;
     b->key = KEY_UNUSED;
 

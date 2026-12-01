@@ -81,7 +81,6 @@ typedef struct barrier
     spin_lock_t lock;
     list_head wait_list;    /* 已到达、但还没凑齐 goal 的进程（等最后一人放行） */
     int goal;               /* 需要同时到达的进程数（init 时给定，测试是 3） */
-    int arrived;            /* 本轮已到达的个数；凑满 goal 时由最后一人清零 */
     int key;                /* 空闲槽位标记：KEY_UNUSED（同 mlocks） */
 } barrier_t;
 
