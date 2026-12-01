@@ -43,7 +43,7 @@ int main(int argc, char **argv)
     }
     pthread_t thread = -1;
     pthread_create(&thread, worker, 0);
-    assert(thread != -1);
+    assert(thread > 0);
     pthread_join(thread);
     for (int i = 0; i < 8; ++i)           // 主线程也能读到工作线程分配的页面
         assert(PAGE(i)[0] == (unsigned long)((role + 1) * 100 + i) &&

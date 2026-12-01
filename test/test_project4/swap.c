@@ -2,7 +2,7 @@
 #include <unistd.h>
 
 /* P4 任务3 自测：访问 256 个虚拟页（1MB），超过内核给每个进程的
- * 128 个常驻页上限，触发 FIFO 换页；全部写完后逐个读回校验。 */
+ * 常驻可换出页上限，触发 FIFO 换页；全部写完后逐个读回校验。 */
 #define N_PAGES 256
 #define BASE    0x20000000lu
 #define STRIDE  (4096 / sizeof(long))
