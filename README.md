@@ -1,12 +1,12 @@
 # UCAS 操作系统研讨课 Project 4 · C-Core 现场验收
 
-五项任务已在课程 PYNQ 开发板上用 `loadbootm` 双核启动验收，板测内核基线为 `78f95fb`。使用已经烧录的验收卡时，从第一节开始。需要重建镜像时，先按第四节操作。
+基线 `78f95fb` 曾在课程 PYNQ 开发板上以 `loadbootm` 双核模式完成五项测试。后来的六页配置也有 `p4_mix`、`consensus`、`swap` 的板测记录，见[六页上限排查报告](log/P4-六页上限故障排查报告.md)。本次提交的镜像仍待上板复测。更换源码后，先按第四节重新构建、烧录，再从第一节开始。
 
 | 任务 | 验收内容 | 用例 |
 |---|---|---|
 | 1 虚拟内存 | 双核启用 Sv39，运行独立地址空间中的用户进程 | `ps`、`fly`、`kill`、`clear` |
 | 2 按需调页 | 第一次读写缺页时建映射，分页开启后互斥锁仍可用 | `rw`、`lock` |
-| 3 FIFO 换页 | 超过 128 个常驻可换出页后，写入 SD 卡并换回 | `swap` |
+| 3 FIFO 换页 | 每进程限 6 个常驻可换出页，超过上限后使用 SD 交换区 | `swap` |
 | 4 线程 | 创建、等待和结束线程，三组线程异步收发 | `join`、`mailbox` |
 | 5 共享内存 | 按 key 共享物理页，解除映射后回收，九个进程完成选举 | `consensus` |
 
@@ -87,7 +87,7 @@ ps
 Success!
 ```
 
-`Success!` 表示每个地址的读回值都一致。`ps` 中该 `rw` 进程应为 `EXITED`。
+`Success!` 表示每个地址的读回值都一致。`ps` 中该 `rw` 进程应为 `EXITED`。按任务书 §5.3 现场换一组用户虚址再跑一次。选尚未使用的页，例如在 `0x18000000` 至 `0x1fffffff` 内任取三个不同页的页首地址。`rw` 以 `long` 读写，所选地址应按 8 字节对齐。
 
 接着在不同的显示行启动两个使用同一把锁的进程。
 
@@ -108,17 +108,15 @@ clear
 exec swap
 ```
 
-测试依次写入 256 个 4 KiB 页，超过每进程 128 个常驻可换出页的限制，然后逐页读回校验。开机后第一次执行会同时显示 SD 读写和数据校验结果。
+测试依次写入 256 个 4 KiB 页，超过每进程 6 个常驻可换出页的限制，然后逐页读回校验。
 
 ```text
 swap test: writing 256 pages...
-swap: first SD write OK (slot 0)
-swap: first SD read OK (slot 0)
 swap test: reading back...
 swap test PASSED (256 pages)
 ```
 
-首写和首读提示分别对应本次启动后的首次成功 SD 交换区写入和读取。同一次开机重跑时，用 `PASSED (256 pages)` 核对数据结果。测试结束后 shell 应返回，`ps` 中 `swap` 为 `EXITED`。如有读回错误，用例会打印 `FAILED at page N`。
+以 `swap test PASSED (256 pages)` 判定本轮读回正确。内核在每次开机首次成功读写交换区时分别打印 `swap: first SD write OK (slot N)`、`swap: first SD read OK (slot N)`，可能在前面的任务中就已打印。测试结束后 shell 应返回，`ps` 中 `swap` 为 `EXITED`。如有读回错误，用例会打印 `FAILED at page N`。
 
 ### 任务 4 · pthread 与三组 mailbox
 
@@ -144,6 +142,7 @@ ps
 - 上半屏出现 `[a-send]`、`[a-recv]` 等六路输出。连续观察几秒，三组 `send` 的 `to` 和 `recv` 的 `from` 计数持续增长。
 - `ps` 中每组各有两条相同 PID 的记录，对应主线程和接收线程。同组线程共用页表并绑在同一核，等待消息或休眠时显示 `BLOCKED`。
 - 逐条 `kill` 三个实际 PID，再执行 `ps`。六条线程记录都应为 `EXITED`，shell 仍能接收下一项命令。
+- 验证重复运行时，清屏并重新执行上面三条 `exec mailbox`。六路应再次出现，两次间隔数秒的观察应看到收发计数继续增加。记录本轮的三个新 PID 并逐条结束。
 
 ### 任务 5 · 多进程共享内存
 
@@ -159,39 +158,39 @@ exec consensus &
 3. 最后上半屏应出现 9 条 `(<pid>) exited!`。执行 `ps`，本轮的 9 个进程都应为 `EXITED`。
 4. 要验证共享页回收后还能使用同一个 key，等本轮全部退出后，执行 `clear` 并再运行一次 `exec consensus &`。应看到新一轮 `is the first!`，仍有 9 个进程就绪并全部退出。
 
+### 六页配置补充回归
+
+在双核板上逐条前台运行，每条都核对本轮输出，再启动下一项。这些用例覆盖五项演示中较难直接观察的情况。
+
+| Shell 命令 | 本轮应见输出 | 检查内容 |
+|---|---|---|
+| `exec p4_mix` | `P4 MIX PASS` | 父子进程各创建线程，在相同私有虚址写不同数据，换页后通过共享页汇总 |
+| `exec p4_vmcheck` | `P4 VMCHECK PASS` | 多页镜像数据、跨页表边界的按需映射、逐字写入与逆序读回 |
+| `exec p4_threadmem` | `P4 THREADMEM PASS` | 两个工作线程在换页压力下保留各自栈上的数据 |
+| `exec p4_waitgroup` | `P4 WAITGROUP PASS` | 主线程先退出时等待整个线程组，以及第三方 kill 最后一个阻塞线程后唤醒已等待的进程 |
+| `exec p4_shmcheck` | `P4 SHMCHECK PASS` | 同 key 多重映射、解除后的私有页、最后一个映射释放后重新获得零页 |
+| `exec p4_shmexit` | `P4 SHMEXIT NORMAL PASS` 和 `P4 SHMEXIT KILL PASS` | 唯一持有者正常退出或在另一核被 kill 后，用同一 key 重新获取整张零页 |
+
 ## 四、重新构建与烧录
 
-在虚拟机的仓库根目录使用课程工具链构建。`make` 的默认配置为大内核锁版，与上板验收配置相同。切换 `FINE_LOCK=1` 等编译选项后也从 `make clean` 开始。
+本次本地提交可以通过 Git bundle 带进虚拟机。在保存 `Project4.bundle` 的 Windows 目录运行 `scp Project4.bundle 127.0.0.1:Project4.bundle`。在课程虚拟机终端执行下列命令，使用一个新的目录编译，保留虚拟机原仓里的调试改动。
 
 ```bash
-cd ~/oslab-course/huangyihao24
+git clone -b Project4 ~/Project4.bundle ~/oslab-course/p4-ccore-1202
+cd ~/oslab-course/p4-ccore-1202
 export PATH=/opt/riscv64-linux/bin:$PATH
-make clean && make
-cat build/kernel.img build/apps.img > build/p4-sd.img
+git rev-parse --short HEAD
+git status --short
+make sd-image
+lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,PARTUUID,MOUNTPOINT
+make floppy
 ```
 
-构建末尾会打印 `[layout] kernel.img`、`[layout] apps.img` 和总扇区数。应用包括 `shell`、`fly`、`rw`、`lock`、`swap`、`join`、`mailbox`、`consensus`。板卡使用 `build/p4-sd.img`，其布局依次为 512 字节 bootblock、内核、AppInfo、连续的应用数据和末尾扇区填充。Makefile 同时生成 `build/image`，额外附加 64 MiB 供 QEMU 的块设备使用。
+烧录前，虚拟机的提交号应与桌面 `Project4` 一致，`git status --short` 应无输出。用已同步的课程仓时，从该仓根目录执行构建和烧录命令即可。`make floppy` 默认按分区 ID `b34b1297-03` 找到课程 SD 卡的第三分区，确认它是未挂载且容量足够的 USB 原始分区，再写入 `build/p4-sd.img` 并逐字节回读。换用另一张课程卡时，可通过 `SD_PART` 指定已确认的第三分区。
 
-使用课程预分区的 SD 卡。将它插入读卡器并交给虚拟机，通过设备列表确认原始镜像分区。
+看到 `SD 镜像回读一致` 后，把 SD 卡插回开发板，接上双核串口，然后运行 `make minicom`。在开发板的固件提示符输入 `loadbootm`，进入其余验收步骤。
 
-```bash
-lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,PARTUUID,MOUNTPOINTS
-```
-
-把下面的 `SD_PART` 替换为 **确认未挂载的 SD 卡第三分区**，例如 `/dev/sdb3`。烧录从这个分区的首扇区开始，换页区位于同一分区的 32 MiB 偏移处。
-
-```bash
-SD_PART=/dev/sdX3
-IMAGE=build/p4-sd.img
-SECTORS=$(( $(stat -c %s "$IMAGE") / 512 ))
-
-sudo dd if="$IMAGE" of="$SD_PART" bs=512 oflag=direct conv=notrunc,fsync status=progress &&
-  sudo blockdev --flushbufs "$SD_PART" &&
-  sudo dd if="$SD_PART" bs=512 count="$SECTORS" iflag=direct status=none | cmp -- "$IMAGE" - &&
-  echo 'SD 镜像回读一致'
-```
-
-看到 `SD 镜像回读一致` 后，把卡插回开发板，从第一节开始验收。
+`build/p4-sd.img` 依次包含 bootblock、内核、AppInfo、应用数据和扇区填充。`build/image` 为 QEMU 的块设备额外预留换页空间。板上的换页区位于 SD 第三分区的 32 MiB 偏移处。
 
 ## 五、关键地址与镜像字段
 
@@ -204,11 +203,11 @@ sudo dd if="$IMAGE" of="$SD_PART" bs=512 oflag=direct conv=notrunc,fsync status=
 | 常驻内核根页表 / 启动根页表 | `0x51000000` / `0x51001000` |
 | 内核动态页起始 | `0xffffffc052000000`（物理 `0x52000000`） |
 | 用户程序入口 | `0x10000`（每进程独立页表） |
-| 主线程用户栈 | 顶 `0xf00010000`，向下 8 页 |
+| 主线程用户栈 | 顶 `0xf00010000`，启动时映射顶页，向下按需分配 |
 | pthread 用户栈 | `0xe00000000` 起，步长 `0x2000` |
 | 共享内存虚址范围 | `0x100000000` 至 `0x100100000`（右端不含） |
 | SD 卡换页区 | 第三分区相对扇区 `0x10000`（32 MiB）起，共 8192 页 |
-| 每进程常驻可换出页上限 | 128 页（`USER_PAGE_LIMIT`） |
+| 每进程常驻可换出页上限 | 6 页（`USER_PAGE_LIMIT`） |
 | 镜像信息字段 | `0x1f0` 为 AppInfo 偏移，`0x1f4` 为 apps 偏移，`0x1f8` 为应用数，`0x1fc` 为内核扇区数，`0x1fe` 为 `55 aa` |
 | 新增系统调用号 | `58/59` 为共享内存获取和解除，`60/61` 为线程创建和等待 |
 | 系统调用约定 | `a7` 为调用号，`a0`–`a4` 为参数，`a0` 接收返回值 |
