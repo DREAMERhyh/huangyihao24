@@ -20,6 +20,7 @@
 
 /* exec 在取得 PCB 之前已经开始装载。每核至多另有一个尚未入队的页表。 */
 #define MAX_SWAP_ENTRIES ((NUM_MAX_TASK + NR_CPUS) * USER_PAGE_LIMIT)
+#define USER_VA_TOP (1UL << 38)
 
 typedef struct {
     PTE *pte;
@@ -38,6 +39,7 @@ static swap_entry_t swap_entries[MAX_SWAP_ENTRIES];
 static uint64_t swap_seq;
 static uint8_t swap_slot_used[SWAP_MAX_PAGES / 8];
 static unsigned swap_slots_in_use;
+static uint8_t swap_read_page[PAGE_SIZE] __attribute__((aligned(PAGE_SIZE)));
 
 typedef struct {
     int key;
@@ -277,17 +279,19 @@ static ptr_t take_user_frame(uintptr_t pgdir, int for_swap_in)
 static ptr_t swap_in_one(PTE *pte, uintptr_t va, uintptr_t pgdir)
 {
     int slot = (int)get_pfn(*pte);
-    ptr_t page = take_user_frame(pgdir, 1);
-    if (!page)
-        return 0;
 
-    if (bios_sd_read((unsigned)kva2pa(page), SWAP_SECTORS_PER_PAGE,
+    /* paging_lock 串行化读缓冲的访问。先读成功再换出旧页，读失败时
+     * 保留当前的 PTE、FIFO 顺序和最后一个空槽。 */
+    if (bios_sd_read((unsigned)kva2pa((uintptr_t)swap_read_page), SWAP_SECTORS_PER_PAGE,
                      SWAP_START_SECTOR +
                          (unsigned)slot * SWAP_SECTORS_PER_PAGE) != 0) {
         printv("swap: SD read failed (slot %d)\r\n", slot);
-        freePage(page);
         return 0;
     }
+    ptr_t page = take_user_frame(pgdir, 1);
+    if (!page)
+        return 0;
+    memcpy((void *)page, swap_read_page, PAGE_SIZE);
 
     set_pfn(pte, kva2pa(page) >> NORMAL_PAGE_SHIFT);
     *pte &= ~_PAGE_SOFT;
@@ -356,6 +360,97 @@ uintptr_t map_user_page(uintptr_t va, uintptr_t pgdir, uint64_t perm)
     return (uintptr_t)page + (va & OFFSET_MASK_4K);
 }
 
+enum user_copy_mode {
+    USER_COPY_READ,
+    USER_COPY_WRITE,
+    USER_COPY_STRING,
+};
+
+/* 通过内核直接映射逐页拷贝。换页失败时返回给调用者，避免在系统调用中嵌套缺页。 */
+static size_t copy_user_memory(void *buffer, uintptr_t va, size_t limit,
+                               enum user_copy_mode mode)
+{
+    uintptr_t pgdir = current_running->pgdir;
+    uint8_t *kernel = buffer;
+    uint64_t perm = _PAGE_USER | (mode == USER_COPY_WRITE ? _PAGE_WRITE : _PAGE_READ);
+    size_t copied = 0;
+
+    if (!pgdir || !va)
+        return 0;
+
+    spin_lock_acquire(&paging_lock);
+    while (copied < limit) {
+        if (va >= USER_VA_TOP)
+            goto fail;
+        PTE *pte = walk_page_table(va, pgdir, 0);
+        if (!pte) {
+            /* 换页区满时，失败的拷贝也无需为新地址分配页表。 */
+            if (swap_slots_in_use >= SWAP_MAX_PAGES - 1 &&
+                swap_entries_for(pgdir) >= USER_PAGE_LIMIT)
+                goto fail;
+            pte = walk_page_table(va, pgdir, 1);
+        }
+        if (!pte || ((*pte & (_PAGE_PRESENT | _PAGE_SOFT)) && (*pte & perm) != perm))
+            goto fail;
+        PTE old = *pte;
+        ptr_t frame = resolve_user_frame(pte, va & ~OFFSET_MASK_4K, pgdir);
+        if (!frame)
+            goto fail;
+        *pte |= _PAGE_ACCESSED;
+        if (mode == USER_COPY_WRITE)
+            *pte |= _PAGE_DIRTY;
+        if (*pte != old) {
+            local_flush_tlb_page(va);
+            if (!(old & _PAGE_PRESENT) && (*pte & _PAGE_EXEC))
+                local_flush_icache_all();
+        }
+
+        size_t offset = va & OFFSET_MASK_4K;
+        size_t count = PAGE_SIZE - offset;
+        if (count > limit - copied)
+            count = limit - copied;
+        uint8_t *user = (uint8_t *)(frame + offset);
+        if (mode == USER_COPY_WRITE) {
+            memcpy(user, kernel + copied, count);
+        } else if (mode == USER_COPY_READ) {
+            memcpy(kernel + copied, user, count);
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                uint8_t byte = user[i];
+                kernel[copied + i] = byte;
+                if (byte == 0) {
+                    copied += i + 1;
+                    goto out;
+                }
+            }
+        }
+        va += count;
+        copied += count;
+    }
+    goto out;
+
+fail:
+    copied = 0;
+out:
+    spin_lock_release(&paging_lock);
+    return copied;
+}
+
+int copy_from_user(void *dst, const void *src, size_t len)
+{
+    return copy_user_memory(dst, (uintptr_t)src, len, USER_COPY_READ) == len;
+}
+
+int copy_to_user(void *dst, const void *src, size_t len)
+{
+    return copy_user_memory((void *)src, (uintptr_t)dst, len, USER_COPY_WRITE) == len;
+}
+
+size_t copy_string_from_user(char *dst, const char *src, size_t limit)
+{
+    return copy_user_memory(dst, (uintptr_t)src, limit, USER_COPY_STRING);
+}
+
 /* ------------------------------------------------------------------ */
 /* 缺页处理                                                            */
 /* ------------------------------------------------------------------ */
@@ -383,7 +478,7 @@ void handle_page_fault(regs_context_t *regs, uint64_t stval, uint64_t scause)
 
     /* 内核空间的缺页不该发生；非规范地址（Sv39 要求 bit63..39 全等于
      * bit38）也修不了，否则会反复缺页死循环。都走统一的报错路径。 */
-    if (((va >> 38) & 1) || (va >> 39) != 0) {
+    if (va >= USER_VA_TOP) {
         handle_bad_fault(regs, stval, scause);
         return;
     }

@@ -45,6 +45,10 @@ extern uintptr_t map_user_page(uintptr_t va, uintptr_t pgdir, uint64_t perm);
 extern void free_user_page(uintptr_t va, uintptr_t pgdir);
 extern void free_user_pgdir(uintptr_t pgdir);
 extern void paging_init(void);
+extern int copy_from_user(void *dst, const void *src, size_t len);
+extern int copy_to_user(void *dst, const void *src, size_t len);
+/* 返回已复制的字节数（包含遇到的 NUL），访问失败返回 0。 */
+extern size_t copy_string_from_user(char *dst, const char *src, size_t limit);
 
 /* 共享内存 */
 extern uintptr_t shm_page_get(int key);

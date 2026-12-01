@@ -196,22 +196,29 @@ static int pack_args(uintptr_t ustack_top_va, uintptr_t ustack_top_kva,
         return 0;
     sp = arr_base;
 
-    /* ③ 参数字符串：argv[i] 是父进程用户地址，内核置 SUM=1 后可直接读 */
+    /* ③ 先把字符串放在子栈参数区的底部，再整体移到指针数组下方。 */
+    if (!copy_from_user(ptrs, argv, argc * sizeof(*ptrs)))
+        return 0;
+    uintptr_t args_bottom = ustack_top_va - ARG_AREA_LIMIT;
+    char *strings = (char *)ARG_KVA(args_bottom);
+    size_t used = 0;
     for (int i = 0; i < argc; ++i) {
-        char *arg = argv[i];
-        if (arg == 0)
+        size_t len = copy_string_from_user(strings + used, (const char *)ptrs[i],
+                                           arr_base - args_bottom - used);
+        if (!len || strings[used + len - 1] != '\0')
             return 0;
-        uint64_t len = strlen(arg) + 1;
-        sp -= len;
-        if (sp < ustack_top_va - ARG_AREA_LIMIT || sp >= ustack_top_va)
-            return 0;
-        memcpy((uint8_t *)ARG_KVA(sp), (const uint8_t *)arg, (uint32_t)len);
-        ptrs[i] = sp;
+        ptrs[i] = used;
+        used += len;
     }
+    sp -= used;
+    char *packed = (char *)ARG_KVA(sp);
+    for (size_t i = used; i > 0; --i)
+        packed[i - 1] = strings[i - 1];
+    memset(strings, 0, sp - args_bottom);
 
     for (int i = 0; i < argc; ++i)
         *(uint64_t *)ARG_KVA(arr_base + (uintptr_t)i * sizeof(uint64_t)) =
-            ptrs[i];
+            sp + ptrs[i];
 
     /* ④ 栈起点：参数区之下、16 对齐（RISC-V psABI 要求） */
     sp &= ~0xFULL;
@@ -286,13 +293,14 @@ pid_t do_exec(char *name, int argc, char **argv, uint64_t mask)
 
     /* ① 名称从用户空间拷进内核（长度封顶 TASK_NAME_LEN-1） */
     char kname[TASK_NAME_LEN];
-    int i = 0;
-    while (i < TASK_NAME_LEN - 1 && name[i] != '\0') {
-        kname[i] = name[i];
-        ++i;
+    if (current_running->pid == 0) {
+        /* 启动 shell 时传入的是内核里的程序名。 */
+        strncpy(kname, name, sizeof(kname) - 1);
+    } else if (!copy_string_from_user(kname, name, sizeof(kname) - 1)) {
+        return 0;
     }
-    kname[i] = '\0';
-    if (i == 0)
+    kname[sizeof(kname) - 1] = '\0';
+    if (kname[0] == '\0')
         return 0;
 
     /* ② 为新进程建独立页表：清空后把内核空间的上半部分复制进来，

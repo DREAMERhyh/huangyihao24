@@ -125,7 +125,7 @@ static void init_syscall(void)
     // 把系统调用号映射到内核函数上（用户侧 invoke_syscall 用 a7 传号）
     syscall[SYSCALL_SLEEP]        = (long (*)())do_sleep;
     syscall[SYSCALL_YIELD]        = (long (*)())do_scheduler;
-    syscall[SYSCALL_WRITE]        = (long (*)())screen_write;
+    syscall[SYSCALL_WRITE]        = (long (*)())screen_write_user;
     syscall[SYSCALL_CURSOR]       = (long (*)())screen_move_cursor;
     syscall[SYSCALL_REFLUSH]      = (long (*)())screen_reflush;
     syscall[SYSCALL_CLEAR]        = (long (*)())screen_clear;

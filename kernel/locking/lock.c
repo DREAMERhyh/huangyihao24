@@ -2,6 +2,7 @@
 #include <os/sched.h>
 #include <os/list.h>
 #include <os/irq.h>
+#include <os/mm.h>
 #include <os/string.h>
 #include <csr.h>
 #include <atomic.h>
@@ -536,11 +537,8 @@ int do_mbox_open(char *name)
 {
     char key[MBOX_NAME_LEN];
 
-    if (!name || !*name)
+    if (!copy_string_from_user(key, name, sizeof(key) - 1) || !key[0])
         return -1;
-    /* 名字来自用户态指针：先拷进内核缓冲、限长、补 '\0'，再拿去比对
-     *   （strncpy 读用户内存，放在锁外做，别占着域锁） */
-    strncpy(key, name, MBOX_NAME_LEN - 1);
     key[MBOX_NAME_LEN - 1] = '\0';
 
     uint64_t sstatus = irq_save();
@@ -662,20 +660,23 @@ int do_mbox_send(int mbox_idx, void *msg, int msg_length)
             return -1;
         }
         if (msg_length <= MAX_MBOX_LENGTH - m->count) {
-            for (int i = 0; i < msg_length; ++i) {
-                m->buffer[m->tail] = ((char *)msg)[i];
-                m->tail = (m->tail + 1) % MAX_MBOX_LENGTH;
+            char data[MAX_MBOX_LENGTH];
+            int ret = -1;
+            if (copy_from_user(data, msg, msg_length)) {
+                for (int i = 0; i < msg_length; ++i) {
+                    m->buffer[m->tail] = data[i];
+                    m->tail = (m->tail + 1) % MAX_MBOX_LENGTH;
+                }
+                m->count += msg_length;
+                while (!list_empty(&m->recv_wait))
+                    do_unblock(m->recv_wait.next);
+                ret = blocked;
             }
-            m->count += msg_length;
-
-            /* 有新数据：把接收方全部叫醒（它们醒来重查"够不够整段取走"） */
-            while (!list_empty(&m->recv_wait))
-                do_unblock(m->recv_wait.next);
 
             FINE_UNLOCK(&sched_lock);
             FINE_UNLOCK(&sync_lock);
             irq_restore(sstatus);
-            return blocked;     /* 返回值 = 本次是否阻塞过（0/1，测试累加成计数） */
+            return ret;     /* 成功返回是否阻塞过，拷贝失败返回 -1。 */
         }
 
         /* 空间不足：记下 blocked、挂到发送等待队列，醒来回循环重查
@@ -717,20 +718,26 @@ int do_mbox_recv(int mbox_idx, void *msg, int msg_length)
             return -1;
         }
         if (m->count >= msg_length) {
+            char data[MAX_MBOX_LENGTH];
+            int head = m->head;
             for (int i = 0; i < msg_length; ++i) {
-                ((char *)msg)[i] = m->buffer[m->head];
-                m->head = (m->head + 1) % MAX_MBOX_LENGTH;
+                data[i] = m->buffer[head];
+                head = (head + 1) % MAX_MBOX_LENGTH;
             }
-            m->count -= msg_length;
-
-            /* 腾出空间：把发送方全部叫醒 */
-            while (!list_empty(&m->send_wait))
-                do_unblock(m->send_wait.next);
+            /* 只有成功拷到用户缓冲区才消费消息，失败时允许重试。 */
+            int ret = -1;
+            if (copy_to_user(msg, data, msg_length)) {
+                m->head = head;
+                m->count -= msg_length;
+                while (!list_empty(&m->send_wait))
+                    do_unblock(m->send_wait.next);
+                ret = blocked;
+            }
 
             FINE_UNLOCK(&sched_lock);
             FINE_UNLOCK(&sync_lock);
             irq_restore(sstatus);
-            return blocked;
+            return ret;
         }
 
         blocked = 1;

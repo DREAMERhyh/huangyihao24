@@ -1,5 +1,6 @@
 #include <screen.h>
 #include <printk.h>
+#include <os/mm.h>
 #include <os/string.h>
 #include <os/sched.h>
 #include <os/irq.h>
@@ -150,18 +151,36 @@ void screen_move_cursor(int x, int y)
 
 void screen_write(char *buff)
 {
-    int i = 0;
-    int l = strlen(buff);
+    FINE_LOCK(&console_lock);
+    while (*buff)
+        screen_write_ch(*buff++);
+    FINE_UNLOCK(&console_lock);
+}
+
+int screen_write_user(const char *buff)
+{
+    char chunk[64];
+    int ret = 0;
 
     /* 任务5：一次锁住整个字符串的写入（fly 刷屏与内核打印互斥） */
     FINE_LOCK(&console_lock);
 
-    for (i = 0; i < l; i++)
-    {
-        screen_write_ch(buff[i]);
+    for (;;) {
+        size_t len = copy_string_from_user(chunk, buff, sizeof(chunk));
+        if (!len) {
+            ret = -1;
+            break;
+        }
+        size_t i = 0;
+        while (i < len && chunk[i])
+            screen_write_ch(chunk[i++]);
+        if (i < len)
+            break;
+        buff += len;
     }
 
     FINE_UNLOCK(&console_lock);
+    return ret;
 }
 
 /*
