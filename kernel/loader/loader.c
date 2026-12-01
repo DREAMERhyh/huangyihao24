@@ -23,44 +23,41 @@ uint64_t load_task_img(const char *taskname, uintptr_t pgdir)
         if (strcmp(tasks[i].name, taskname) != 0)
             continue;
 
-        uint32_t abs_off = (uint32_t)boot_apps_base_off + tasks[i].start_byte;
-        uint32_t sector = abs_off / SECTOR_SIZE;
-        uint32_t offset = abs_off % SECTOR_SIZE;
+        uint64_t abs_off = boot_apps_base_off + tasks[i].start_byte;
         uint32_t size = tasks[i].byte_size;
         uint32_t mem_size = tasks[i].mem_size;
-        uint32_t need = NBYTES2SEC(offset + size);
         uintptr_t va = tasks[i].vaddr_entry;
 
-        if ((va & OFFSET_MASK_4K) || size == 0 ||
-            offset + (uint64_t)size > LOAD_STAGING_BYTES)
+        if ((va & OFFSET_MASK_4K) || size == 0)
             return 0;
         if (mem_size < size)
             mem_size = size;
 
-        if (bios_sd_read((unsigned)kva2pa((uintptr_t)load_staging), need,
-                         sector) != 0)
-            return 0;
-
-        uint32_t remain = size;
+        uint32_t staged = 0;
         uint32_t src_off = 0;
 
-        for (uint32_t done = 0; done < mem_size; done += PAGE_SIZE) {
-            uintptr_t cur_va = va + done;
-            uintptr_t page_va = ROUNDDOWN(cur_va, PAGE_SIZE);
-            uintptr_t kva = alloc_page_helper(page_va, pgdir);
-            uint32_t page_off = (uint32_t)(cur_va & (PAGE_SIZE - 1));
-            uint32_t n = PAGE_SIZE - page_off;
-
-            if (n > mem_size - done)
-                n = mem_size - done;
-            if (n > remain)
-                n = remain;
-
-            if (n > 0) {
-                memcpy((void *)(kva + page_off),
-                       (const void *)(load_staging + offset + src_off), n);
+        for (uintptr_t done = 0; done < mem_size; done += PAGE_SIZE) {
+            if (staged == 0 && done < size) {
+                uint64_t pos = abs_off + done;
+                src_off = pos % SECTOR_SIZE;
+                uint32_t capacity = LOAD_STAGING_BYTES - src_off;
+                staged = size - done;
+                /* 仅最后一次读取允许截在用户页中间。下一批从新页开始。 */
+                if (staged > capacity)
+                    staged = ROUNDDOWN(capacity, PAGE_SIZE);
+                if (bios_sd_read((unsigned)kva2pa((uintptr_t)load_staging),
+                                 NBYTES2SEC(src_off + staged),
+                                 pos / SECTOR_SIZE) != 0)
+                    return 0;
+            }
+            uintptr_t kva = alloc_page_helper(va + done, pgdir);
+            if (kva == 0)
+                return 0;  /* do_exec 回收已经装入的页。 */
+            if (staged) {
+                uint32_t n = staged < PAGE_SIZE ? staged : PAGE_SIZE;
+                memcpy((uint8_t *)kva, load_staging + src_off, n);
                 src_off += n;
-                remain -= n;
+                staged -= n;
             }
         }
 
