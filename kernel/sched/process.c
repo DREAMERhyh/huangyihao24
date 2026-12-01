@@ -53,7 +53,7 @@ static void task_stack_free(ptr_t base)
  * PCB 定位 / 分配 */
 static int is_idle_pcb(pcb_t *t)
 {
-    return t >= &pid0_pcb[0] && t < &pid0_pcb[NR_CPUS];
+    return t->pid == 0;
 }
 
 static pcb_t *find_pcb_by_pid(pid_t pid)
@@ -68,10 +68,11 @@ static pcb_t *find_pcb_by_pid(pid_t pid)
 }
 
 /* P4：按线程号找 PCB（pthread_join 用） */
-static pcb_t *find_pcb_by_tid(pid_t tid)
+static pcb_t *find_thread(pid_t pid, pid_t tid)
 {
     for (int i = 0; i < NUM_MAX_TASK; ++i) {
-        if (pcb[i].name[0] != '\0' && pcb[i].tid == tid)
+        if (pcb[i].name[0] != '\0' && pcb[i].is_thread &&
+            pcb[i].pid == pid && pcb[i].tid == tid)
             return &pcb[i];
     }
     return 0;
@@ -80,22 +81,25 @@ static pcb_t *find_pcb_by_tid(pid_t tid)
 /* P4：pid 还有没有线程正在某个核上跑？kill/页表回收/主 PCB 复用都要问。 */
 static int pid_on_cpu(pid_t pid)
 {
-    for (int i = 0; i < NUM_MAX_TASK; ++i)
-        if (pcb[i].name[0] != '\0' && pcb[i].pid == pid &&
-            task_on_cpu(&pcb[i]))
+    for (int i = 0; i < NR_CPUS; ++i)
+        if (core_running[i] && core_running[i]->pid == pid)
             return 1;
     return 0;
 }
 
-/* 同 pid 里除 self 之外，还有没有线程在核上？do_exit 的"最后一个线程"
- * 判断要用：正在退出的自己也在 core_running[] 上，不能把它算成别人。 */
-static int pid_on_cpu_except(pid_t pid, pcb_t *self)
+/* 调度器切换 satp 后、或 kill 整组后调用；调用者持有 sched_lock 或 BKL。
+ * 主 PCB 的 wait_list 只存 waitpid，统一在页表回收后唤醒。 */
+void reap_exited_process(pid_t pid)
 {
-    for (int i = 0; i < NUM_MAX_TASK; ++i)
-        if (&pcb[i] != self && pcb[i].name[0] != '\0' && pcb[i].pid == pid &&
-            task_on_cpu(&pcb[i]))
-            return 1;
-    return 0;
+    pcb_t *main_task = find_pcb_by_pid(pid);
+    if (main_task == 0 || main_task->thread_count != 0 ||
+        main_task->pgdir == 0 || pid_on_cpu(pid))
+        return;
+
+    free_user_pgdir(main_task->pgdir);
+    main_task->pgdir = 0;
+    while (!list_empty(&main_task->wait_list))
+        do_unblock(main_task->wait_list.next);
 }
 
 /* 替 task 释放它持有的所有互斥锁。调用者必须持 sync_lock + sched_lock
@@ -131,20 +135,12 @@ static pcb_t *alloc_pcb(void)
     for (int i = 0; i < NUM_MAX_TASK; ++i) {
         if (pcb[i].status == TASK_EXITED && list_empty(&pcb[i].wait_list)
             && !task_on_cpu(&pcb[i])
-            /* 主线程的 PCB 只有在没有存活线程时才可复用；线程 PCB 可以。
-             * 若同 pid 还有线程在核上（例如 kill 后尚未切走），主 PCB
-             * 也不能复用，否则它挂着的 pgdir 会被提前回收。 */
-            && (pcb[i].is_thread ||
-                (pcb[i].thread_count == 0 && !pid_on_cpu(pcb[i].pid)))) {
+            /* 页表回收后，所有同 pid 线程都已下核，主 PCB 才可复用。 */
+            && (pcb[i].is_thread || pcb[i].pgdir == 0)) {
             task_stack_free(pcb[i].kernel_stack_base);
             pcb[i].kernel_stack_base = 0;
             pcb[i].user_stack_base = 0;
             pcb[i].killed = 0;
-            /* 主 PCB 若还挂着未被回收的页表（例如被 kill），在这里回收。 */
-            if (!pcb[i].is_thread && pcb[i].pgdir != 0) {
-                free_user_pgdir(pcb[i].pgdir);
-                pcb[i].pgdir = 0;
-            }
             return &pcb[i];
         }
     }
@@ -497,10 +493,9 @@ int do_pthread_join(pid_t tid)
         do_exit();
     }
 
-    pcb_t *target = find_pcb_by_tid(tid);
+    pcb_t *target = find_thread(current_running->pid, tid);
     /* 只能 join 同进程的线程：别的进程的 tid 空间互不可见。 */
-    if (target == 0 || target == current_running || !target->is_thread ||
-        target->pid != current_running->pid ||
+    if (target == 0 || target == current_running ||
         target->status == TASK_EXITED) {
         FINE_UNLOCK(&sched_lock);
         return 0;
@@ -517,8 +512,7 @@ int do_pthread_join(pid_t tid)
 /* =====================================================================
  * do_exit：结束当前进程
  *   进程执行完 crt0 里的 sys_exit（或显式调）后走这里：标记 EXITED、
- *   唤醒所有 waitpid 本进程者，然后让出 CPU；两张栈留到 PCB 被真正
- *   复用（alloc_pcb）时才归还。
+ *   唤醒 join 此线程的等待者，然后让出 CPU。整个进程结束后才唤醒 waitpid。
  *   EXITED 的 PCB 不进任何队列，do_scheduler 不会再选它；PCB 槽位与
  *   栈空间由后续 exec 复用（见 alloc_pcb / task_stack_alloc）。
  * ===================================================================== */
@@ -536,38 +530,22 @@ void do_exit(void)
     release_held_locks(task);
     task->status = TASK_EXITED;
 
-    while (!list_empty(&task->wait_list))
-        do_unblock(task->wait_list.next);
-
     /* P4：线程退出时归还它独占的那页用户栈；页表仍由整个进程共享。 */
-    if (task->is_thread && task->user_stack_base != 0 && task->pgdir != 0) {
-        free_user_page(task->user_stack_base, task->pgdir);
-        task->user_stack_base = 0;
+    if (task->is_thread) {
+        while (!list_empty(&task->wait_list))
+            do_unblock(task->wait_list.next);
+        if (task->user_stack_base != 0 && task->pgdir != 0) {
+            free_user_page(task->user_stack_base, task->pgdir);
+            task->user_stack_base = 0;
+        }
     }
 
-    /* P4：线程/进程共用一个根页表。最后一个线程退出时才回收页表。 */
+    /* 运行中的线程仍使用这张页表。调度器切走后完成回收和 waitpid 唤醒。 */
     pcb_t *main_task = find_pcb_by_pid(task->pid);
-    if (main_task != 0 && main_task->thread_count > 0) {
+    if (main_task != 0 && main_task->thread_count > 0)
         main_task->thread_count--;
-        if (main_task->thread_count == 0) {
-            /* 主线程先退出时，waitpid 可能还挂在主 PCB 的 wait_list 上；
-             * 最后一个线程退出时替它收尾。 */
-            while (!list_empty(&main_task->wait_list))
-                do_unblock(main_task->wait_list.next);
-        }
-        if (main_task->thread_count == 0 && main_task->pgdir != 0 &&
-            !pid_on_cpu_except(task->pid, task)) {
-            /* 先把本核 satp 切回内核页表，再释放这个进程的页表：
-             * 否则另一核可能立刻把刚释放的根页表页分配走并清零，
-             * 而本核 satp 还指着它。 */
-            set_satp(SATP_MODE_SV39, 0, PGDIR_PA >> NORMAL_PAGE_SHIFT);
-            local_flush_tlb_all();
-            free_user_pgdir(main_task->pgdir);
-            main_task->pgdir = 0;
-        }
-    }
 
-    /* ★ 两张栈不在这里归还（以前在这里还，是重磅 bug）：本任务此刻还
+    /* ★ 内核栈不在这里归还：本任务此刻还
      *   踩着自己的内核栈执行——下面还有调度决策、M 态定时器和 switch_to。
      *   把栈放进空闲池，别的核一次 exec 就可能把这块内存装成新任务，
      *   两边现场当场互相踩烂（实测症状：活任务的 kernel_sp 指向被
@@ -590,7 +568,7 @@ void do_exit(void)
  *                                    （design review 明确要求处理的情形）
  *     · 它在就绪/睡眠/任意 block 队列上 → 摘掉
  *       （侵入式链表删结点不需要知道队列头，直接 list_del 即可）
- *     · 有人在 waitpid 它           → 醒；它们应自行按 pid 判断结果
+ *     · 有人在 waitpid 它           → 整组页表回收后统一唤醒
  * ===================================================================== */
 int do_kill(pid_t pid)
 {
@@ -624,10 +602,12 @@ int do_kill(pid_t pid)
         if (task->status == TASK_READY || task->status == TASK_BLOCKED)
             list_del(&task->list);
 
-        /* ③ 终态 + 唤醒所有等待者 */
+        /* ③ 线程的 join 可以结束，主 PCB 上的 waitpid 还要等待页表回收。 */
         task->status = TASK_EXITED;
-        while (!list_empty(&task->wait_list))
-            do_unblock(task->wait_list.next);
+        if (task->is_thread) {
+            while (!list_empty(&task->wait_list))
+                do_unblock(task->wait_list.next);
+        }
 
         /* ④ 归还栈：只有它已完整下核才能动。还在核上的（正在跑、切换中、
          *   或处在 block 与 do_scheduler 之间的几步里）留给 alloc_pcb 复用
@@ -643,14 +623,10 @@ int do_kill(pid_t pid)
     if (!killed)
         goto out;
 
-    /* 整个线程组都已置终态；页表要等所有同 pid PCB 都下核才能回收，
-     * 否则还在核上的线程还在用这张页表。下不了核的那份留给 alloc_pcb
-     * 复用主 PCB 时回收（它也检查 pid_on_cpu）。 */
+    /* 整个线程组都已置终态。若仍在核上运行，调度器在最后一次切走时
+     * 收回页表及资源，并唤醒 waitpid 等待者。 */
     main_task->thread_count = 0;
-    if (main_task->pgdir != 0 && !pid_on_cpu(pid)) {
-        free_user_pgdir(main_task->pgdir);
-        main_task->pgdir = 0;
-    }
+    reap_exited_process(pid);
     ret = 1;
 
 out:
@@ -671,44 +647,30 @@ out:
  * ===================================================================== */
 int do_waitpid(pid_t pid)
 {
-    /* 任务5：细粒度版把"判子进程状态"和"挂到它的 wait_list"放进同一个
-     *   sched_lock 临界段——否则子进程在核 1 上退出（改状态+唤醒等待者）
-     *   可能插在我们的两次操作之间，我们随后照睡不误，永久卡死。
-     *   大锁版宏为空（BKL 本来就在 trap 入口持有，天然互斥），等价原逻辑。
-     * P4：主线程先退出时 wait_list 会被提前唤醒，所以用循环重查，
-     *   直到整个线程组都结束（thread_count==0）才返回。 */
-    for (;;) {
-        FINE_LOCK(&sched_lock);
+    FINE_LOCK(&sched_lock);
 
-        /* 已被 kill：不能挂到 wait_list 上（同 do_pthread_join 的理由）。 */
-        if (current_running->killed) {
-            FINE_UNLOCK(&sched_lock);
-            do_exit();
-        }
+    if (current_running->killed) {
+        FINE_UNLOCK(&sched_lock);
+        do_exit();
+    }
 
-        pcb_t *task = find_pcb_by_pid(pid);
+    pcb_t *task = find_pcb_by_pid(pid);
+    if (task == 0 || is_idle_pcb(task) || pid == current_running->pid) {
+        FINE_UNLOCK(&sched_lock);
+        return 0;
+    }
 
-        /* P3 评审补丁：pid==0 会解析到本核 idle、pid==自己 会解析到自身——
-         *   两者的 wait_list 都永远等不到"退出唤醒"，直接按"无可等待对象"
-         *   返回 0（与 pid 不存在的语义一致），避免调用者永睡。 */
-        if (task == 0 || is_idle_pcb(task) || task == current_running) {
-            FINE_UNLOCK(&sched_lock);
-            return 0;
-        }
-
-        if (task->status == TASK_EXITED && task->thread_count == 0) {
-            FINE_UNLOCK(&sched_lock);
-            return pid;
-        }
-
-        /* 挂到对方的 wait_list 上睡觉；对方 exit/kill 时会被唤醒 */
+    /* 一个临界区内检查并入队，避免错过退出事件。仅整组回收才会唤醒
+     * 这里的等待者。醒来后目标 PCB 可能已复用，直接返回已等待的 pid。 */
+    if (task->pgdir != 0) {
         current_running->status = TASK_BLOCKED;
         list_add_tail(&current_running->list, &task->wait_list);
-
         FINE_UNLOCK(&sched_lock);
-
         do_scheduler();
+    } else {
+        FINE_UNLOCK(&sched_lock);
     }
+    return pid;
 }
 
 /* =====================================================================

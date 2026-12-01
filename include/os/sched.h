@@ -210,6 +210,7 @@ extern pid_t do_exec(char *name, int argc, char *argv[], uint64_t mask);
 extern void do_exit(void);
 extern int do_kill(pid_t pid);
 extern int do_waitpid(pid_t pid);
+extern void reap_exited_process(pid_t pid);
 /* P4：pthread_create/join 的内核实现 */
 extern pid_t do_pthread_create(void (*entry)(void *, void *),
                                void (*start_routine)(void *), void *arg);

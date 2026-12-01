@@ -263,6 +263,9 @@ static void schedule(int timer_tick)
     local_flush_tlb_all();
     local_flush_icache_all();
 
+    if (prev->status == TASK_EXITED)
+        reap_exited_process(prev->pid);
+
     // TODO: [p2-task1] switch_to current_running
     /* P3 任务3：大内核锁在"切换缝隙"里交接（与 entry.S 的 new_task_entry、
      *   trap 入口/出口的 lock/unlock 共同维持不变式，详见 kernel/smp/smp.c）：
