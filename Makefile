@@ -9,8 +9,9 @@ PROJECT_IDX	= 4
 # -----------------------------------------------------------------------
 
 SHELL       = /bin/sh
-DISK        = /dev/sdb
-TTYUSB1     = /dev/ttyUSB1
+DISK        ?=
+SD_PART     ?= $(if $(DISK),$(DISK)3,/dev/disk/by-partuuid/b34b1297-03)
+TTYUSB1     ?= $(firstword $(wildcard /dev/serial/by-id/usb-Xilinx_TUL_*-if01-port0) /dev/ttyUSB1)
 DIR_OSLAB   = $(HOME)/OSLab-RISC-V
 DIR_QEMU    = $(DIR_OSLAB)/qemu
 DIR_UBOOT   = $(DIR_OSLAB)/u-boot
@@ -39,20 +40,21 @@ CFLAGS          = -O2 -std=gnu11 -fno-builtin -nostdlib -nostdinc -Wall -mcmodel
 # 任务5：细粒度锁开关（两份内核镜像）
 #   make                                 → 大内核锁版（默认）image
 #   make FINE_LOCK=1                     → 细粒度锁版 image
-#   ★ 切换开关必须先 make clean：.o 的依赖不包含 CFLAGS，增量 make
-#     不会因开关变化重编（会拿着旧 .o 链出错误版本的 image）。
-#   两版镜像的产出与对比流程见 .scratch/p3-scenarios.md §3。
+#   切换开关会自动重新链接内核，用户程序不受此开关影响。
 # -----------------------------------------------------------------------
 FINE_LOCK       ?= 0
 ifeq ($(FINE_LOCK),1)
-CFLAGS          += -DFINE_GRAIN_LOCK
+KERNEL_LOCK_MODE = fine
+KERNEL_LOCK_CFLAGS = -DFINE_GRAIN_LOCK
+else
+KERNEL_LOCK_MODE = big
 endif
 
 BOOT_INCLUDE    = -I$(DIR_ARCH)/include
 BOOT_CFLAGS     = $(CFLAGS) $(BOOT_INCLUDE) -no-pie -Wl,--build-id=none -Wl,--defsym=TEXT_START=$(BOOTLOADER_ENTRYPOINT) -T riscv.lds
 
 KERNEL_INCLUDE  = -I$(DIR_ARCH)/include -Iinclude -Idrivers
-KERNEL_CFLAGS   = $(CFLAGS) $(KERNEL_INCLUDE) -no-pie -Wl,--build-id=none -Wl,--defsym=TEXT_START=$(KERNEL_ENTRYPOINT) -T riscv.lds
+KERNEL_CFLAGS   = $(CFLAGS) $(KERNEL_LOCK_CFLAGS) $(KERNEL_INCLUDE) -no-pie -Wl,--build-id=none -Wl,--defsym=TEXT_START=$(KERNEL_ENTRYPOINT) -T riscv.lds
 
 USER_INCLUDE    = -I$(DIR_TINYLIBC)/include
 USER_CFLAGS     = $(CFLAGS) $(USER_INCLUDE)
@@ -80,6 +82,10 @@ DIR_LIBS        = ./libs
 DIR_TINYLIBC    = ./tiny_libc
 DIR_TEST        = ./test
 DIR_TEST_PROJ   = $(DIR_TEST)/test_project$(PROJECT_IDX)
+
+HEADERS_ARCH   := $(wildcard $(DIR_ARCH)/include/*.h $(DIR_ARCH)/include/asm/*.h)
+HEADERS_KERNEL := $(HEADERS_ARCH) $(wildcard include/*.h include/os/*.h include/sys/*.h $(DIR_DRIVERS)/*.h)
+HEADERS_USER   := $(wildcard $(DIR_TINYLIBC)/include/*.h)
 
 BOOTLOADER_ENTRYPOINT   = 0x50200000
 KERNEL_ENTRYPOINT       = 0xffffffc050202000
@@ -141,14 +147,26 @@ dirs:
 clean:
 	rm -rf $(DIR_BUILD)
 
-# 任务5：两张镜像分别写入 SD 卡（等价于单文件 image 的连续扇区），方案说明见
-# log/task5-设计提案.md §4。本机无板卡、一切到 QEMU 层，采用方案 A（单 dd，
-# 与 QEMU 用同一个 image，一致性验证最简单）。
-# 方案 B（上板时切换）：kernel.img 写 $(DISK)3 首部；apps.img 写到偏移
-#   (1 + 内核扇区数 + 1) 扇区，即 seek=((0x1fc 处读到的 K)+2)（dd 默认 bs=512）。
-floppy:
-	sudo fdisk -l $(DISK)
-	sudo dd if=$(DIR_BUILD)/image of=$(DISK)3 conv=notrunc
+# SD 卡只接收 bootblock、内核和应用的数据。QEMU 专用填充留在 build/image。
+floppy: sd-image
+	@set -eu; \
+	  part=$$(readlink -e "$(SD_PART)") || { echo '未找到课程 SD 卡第三分区，请检查 USB 接管' >&2; exit 1; }; \
+	  parent=$$(lsblk -dn -o PKNAME "$$part"); \
+	  usage=$$(lsblk -dn -o FSTYPE,MOUNTPOINT "$$part"); \
+	  if [ ! -b "$$part" ] || [ "$$(cat /sys/class/block/$${part##*/}/partition 2>/dev/null)" != 3 ] || \
+	     [ -z "$$parent" ] || [ "$$(lsblk -dn -o TRAN "/dev/$$parent")" != usb ] || \
+	     [ -n "$$(printf '%s' "$$usage" | tr -d '[:space:]')" ]; then \
+	    echo "烧录需要未挂载且无文件系统的 USB 第三分区，当前目标 $$part" >&2; exit 1; \
+	  fi; \
+	  sectors=$$(cat "/sys/class/block/$${part##*/}/size"); \
+	  [ "$$sectors" -ge 131072 ] || { echo '第三分区不足 64 MiB，无法容纳 P4 交换区' >&2; exit 1; }; \
+	  payload='$(DIR_BUILD)/p4-sd.img'; \
+	  bytes=$$(stat -c %s "$$payload"); \
+	  echo "烧录 $$payload 到 $$part"; \
+	  sudo dd if="$$payload" of="$$part" bs=512 oflag=direct conv=notrunc,fsync status=progress; \
+	  sudo blockdev --flushbufs "$$part"; \
+	  sudo cmp -n "$$bytes" "$$payload" "$$part"; \
+	  echo 'SD 镜像回读一致'
 
 asm: $(ELF_BOOT) $(ELF_MAIN) $(ELF_USER)
 	for elffile in $^; do $(OBJDUMP) -d $$elffile > $(notdir $$elffile).txt; done
@@ -169,7 +187,7 @@ debug-smp:
 	$(QEMU) $(QEMU_OPTS) $(QEMU_SMP_OPT) $(QEMU_DEBUG_OPT)
 
 minicom:
-	sudo $(MINICOM) -D $(TTYUSB1)
+	sudo $(MINICOM) -D $(TTYUSB1) -b 115200
 
 .PHONY: all dirs clean floppy asm gdb run debug viewlog minicom
 
@@ -177,25 +195,34 @@ minicom:
 # UCAS-OS Rules
 # -----------------------------------------------------------------------
 
-$(ELF_BOOT): $(SRC_BOOT) riscv.lds
+$(ELF_BOOT): $(SRC_BOOT) riscv.lds $(HEADERS_ARCH) Makefile | dirs
 	$(CC) $(BOOT_CFLAGS) -o $@ $(SRC_BOOT) -e main
 
-$(ELF_MAIN): $(SRC_MAIN) riscv.lds
-	$(CC) $(KERNEL_CFLAGS) -o $@ $(SRC_MAIN) -e _boot
+# 旧构建目录可能没有标记。仅成功链接后记录本次锁配置。
+KERNEL_LOCK_STAMP := $(DIR_BUILD)/.kernel-lock-$(KERNEL_LOCK_MODE)
+ifeq ($(wildcard $(KERNEL_LOCK_STAMP)),)
+.PHONY: force-kernel-lock
+$(ELF_MAIN): force-kernel-lock
+endif
 
-$(OBJ_CRT0): $(SRC_CRT0)
+$(ELF_MAIN): $(SRC_MAIN) riscv.lds $(HEADERS_KERNEL) Makefile | dirs
+	@rm -f $(DIR_BUILD)/.kernel-lock-big $(DIR_BUILD)/.kernel-lock-fine
+	$(CC) $(KERNEL_CFLAGS) -o $@ $(SRC_MAIN) -e _boot
+	@touch $(KERNEL_LOCK_STAMP)
+
+$(OBJ_CRT0): $(SRC_CRT0) $(HEADERS_ARCH) Makefile | dirs
 	$(CC) $(USER_CFLAGS) -I$(DIR_ARCH)/include -c $< -o $@
 
 $(LIB_TINYC): $(OBJ_LIBC)
 	$(AR) rcs $@ $^
 
-$(DIR_BUILD)/%.o: $(DIR_TINYLIBC)/%.c
+$(DIR_BUILD)/%.o: $(DIR_TINYLIBC)/%.c $(HEADERS_USER) Makefile | dirs
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(DIR_BUILD)/%: $(DIR_TEST_PROJ)/%.c $(OBJ_CRT0) $(LIB_TINYC) riscv.lds
+$(DIR_BUILD)/%: $(DIR_TEST_PROJ)/%.c $(OBJ_CRT0) $(LIB_TINYC) riscv.lds $(HEADERS_USER) Makefile
 	$(CC) $(USER_CFLAGS) -o $@ $(OBJ_CRT0) $< $(USER_LDFLAGS) -Wl,--defsym=TEXT_START=$(USER_ENTRYPOINT) -T riscv.lds
 
-$(DIR_BUILD)/%: $(DIR_TEST)/%.c $(OBJ_CRT0) $(LIB_TINYC) riscv.lds
+$(DIR_BUILD)/%: $(DIR_TEST)/%.c $(OBJ_CRT0) $(LIB_TINYC) riscv.lds $(HEADERS_USER) Makefile
 	$(CC) $(USER_CFLAGS) -o $@ $(OBJ_CRT0) $< $(USER_LDFLAGS) -Wl,--defsym=TEXT_START=$(USER_ENTRYPOINT) -T riscv.lds
 
 elf: $(ELF_BOOT) $(ELF_MAIN) $(LIB_TINYC) $(ELF_USER)
@@ -206,20 +233,18 @@ elf: $(ELF_BOOT) $(ELF_MAIN) $(LIB_TINYC) $(ELF_USER)
 # Host Linux Rules
 # -----------------------------------------------------------------------
 
-$(ELF_CREATEIMAGE): $(SRC_CREATEIMAGE)
+$(ELF_CREATEIMAGE): $(SRC_CREATEIMAGE) | dirs
 	$(HOST_CC) $(SRC_CREATEIMAGE) -o $@ -ggdb -Wall
 
-# 任务5：createimage 产出 kernel.img 与 apps.img 两个文件；
-# `cat` 拼接成 build/image（QEMU 用，等价于两文件分别写入 SD 卡连续扇区）。
-# dirs 放普通依赖首位：make 按书写顺序构建（非并行），确保 build/ 先建好
-#   ——createimage 的链接/bootblock 的输出都依赖 build/ 存在（make clean
-#   后直接 make image 踩过 "No such file or directory"）。
-# 调用与参数里显式排除 dirs/createimage（不用 $< 取首个依赖——dirs 进列表
-#   后 $< 会变成 dirs，踩过 "跑成 ./dirs"）。
-image: dirs $(ELF_CREATEIMAGE) $(ELF_BOOT) $(ELF_MAIN) $(ELF_USER)
-	cd $(DIR_BUILD) && ./createimage --extended $(filter-out dirs createimage, $(^F))
-	cd $(DIR_BUILD) && cat kernel.img apps.img > image
-	# P4：QEMU/板上的 swap 区在 32MB 处，镜像后面补 64MB 零空间
-	cd $(DIR_BUILD) && dd if=/dev/zero of=image oflag=append conv=notrunc bs=64M count=1
+# p4-sd.img 用于烧录。QEMU 的 image 额外补零来模拟 SD 上的交换区。
+sd-image: $(ELF_CREATEIMAGE) $(ELF_BOOT) $(ELF_MAIN) $(ELF_USER)
+	cd $(DIR_BUILD) && ./createimage --extended $(filter-out createimage, $(^F))
+	cd $(DIR_BUILD) && cat kernel.img apps.img > p4-sd.img
+	@bytes=$$(stat -c %s "$(DIR_BUILD)/p4-sd.img"); \
+	  [ "$$bytes" -gt 0 ] && [ "$$((bytes % 512))" -eq 0 ] && [ "$$bytes" -le 33554432 ] || \
+	  { echo 'P4 载荷须对齐扇区且在 32 MiB 交换区起点前结束' >&2; exit 1; }
 
-.PHONY: image
+image: sd-image
+	cd $(DIR_BUILD) && cp p4-sd.img image && truncate -s 64M image
+
+.PHONY: sd-image image
