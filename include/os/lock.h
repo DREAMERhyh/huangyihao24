@@ -135,12 +135,14 @@ typedef struct mailbox
     int tail;                   /* 写指针：下一个要写入的位置 */
     int count;                  /* 当前存了多少字节（判空间/判取走的依据） */
     int refcount;               /* open 引用计数；减到 0 才释放槽位 */
+    uint64_t generation;        /* 区分同一槽位关闭前后的两只信箱 */
 } mailbox_t;
 
 #define MBOX_NUM 16
 void init_mbox();
 int do_mbox_open(char *name);
 void do_mbox_close(int mbox_idx);
+void mbox_close_all_locked(struct pcb *process);
 int do_mbox_send(int mbox_idx, void * msg, int msg_length);
 int do_mbox_recv(int mbox_idx, void * msg, int msg_length);
 

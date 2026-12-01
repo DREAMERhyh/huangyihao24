@@ -31,6 +31,7 @@
 
 #include <type.h>
 #include <os/list.h>
+#include <os/lock.h>
 #include <os/task.h>
 #include <os/smp.h>
 
@@ -91,6 +92,9 @@ typedef struct pcb
     /* P4：本进程的线程数（只在主线程 PCB 上有意义，用于最后一个线程退出时
      * 回收页表）。 */
     int thread_count;
+
+    /* 全组共享的邮箱打开计数；最后一个线程退出或整组被 kill 时归还。 */
+    int mbox_refs[MBOX_NUM];
 
     /* P4：已被 kill。调度/加锁路径看到它就拒绝把任务重新变成可运行状态，
      * 防止"已 kill 的任务再跑一圈、把别人的锁放掉"的僵尸复活。 */
@@ -211,6 +215,7 @@ extern void do_exit(void);
 extern int do_kill(pid_t pid);
 extern int do_waitpid(pid_t pid);
 extern void reap_exited_process(pid_t pid);
+extern pcb_t *find_pcb_by_pid(pid_t pid);
 /* P4：pthread_create/join 的内核实现 */
 extern pid_t do_pthread_create(void (*entry)(void *, void *),
                                void (*start_routine)(void *), void *arg);

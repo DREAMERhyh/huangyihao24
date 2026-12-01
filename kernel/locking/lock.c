@@ -537,6 +537,7 @@ void init_mbox(void)
         mboxes[i].name[0] = '\0';
         mboxes[i].head = mboxes[i].tail = mboxes[i].count = 0;
         mboxes[i].refcount = 0;
+        mboxes[i].generation = 0;
     }
 }
 
@@ -544,6 +545,8 @@ int do_mbox_open(char *name)
 {
     char key[MBOX_NAME_LEN];
 
+    if (!name || !*name)
+        return -1;
     /* 名字来自用户态指针：先拷进内核缓冲、限长、补 '\0'，再拿去比对
      *   （strncpy 读用户内存，放在锁外做，别占着域锁） */
     strncpy(key, name, MBOX_NAME_LEN - 1);
@@ -552,7 +555,11 @@ int do_mbox_open(char *name)
     uint64_t sstatus = irq_save();
     int ret = -1;
 
-    FINE_LOCK(&sync_lock);      /* 名字表/引用计数属 sync 域 */
+    FINE_LOCK(&sync_lock);
+    FINE_LOCK(&sched_lock);
+    pcb_t *process = find_pcb_by_pid(current_running->pid);
+    if (process == 0 || current_running->killed)
+        goto out;
 
     for (int i = 0; i < MBOX_NUM; ++i) {
         if (mboxes[i].name[0] != '\0' && strcmp(mboxes[i].name, key) == 0) {
@@ -571,6 +578,7 @@ int do_mbox_open(char *name)
             mboxes[i].name[MBOX_NAME_LEN - 1] = '\0';
             mboxes[i].head = mboxes[i].tail = mboxes[i].count = 0;
             mboxes[i].refcount = 1;
+            ++mboxes[i].generation;
             ret = i;    // 信箱槽位分配成功
             goto out;
         }
@@ -578,26 +586,54 @@ int do_mbox_open(char *name)
     // 槽位用光：ret 保持 -1
 
 out:
+    if (ret >= 0)
+        ++process->mbox_refs[ret];
+    FINE_UNLOCK(&sched_lock);
     FINE_UNLOCK(&sync_lock);
     irq_restore(sstatus);
     return ret;
 }
 
+/* 调用者持 sync_lock 和 sched_lock。线程组共享 open 引用，最后一个
+ * 持有者退出或关闭时，丢弃余留数据，并让阻塞中的调用返回。 */
+static void mbox_drop_refs(mailbox_t *m, int refs)
+{
+    m->refcount -= refs;
+    if (m->refcount != 0)
+        return;
+
+    m->name[0] = '\0';
+    m->head = m->tail = m->count = 0;
+    while (!list_empty(&m->send_wait))
+        do_unblock(m->send_wait.next);
+    while (!list_empty(&m->recv_wait))
+        do_unblock(m->recv_wait.next);
+}
+
+void mbox_close_all_locked(pcb_t *process)
+{
+    for (int i = 0; i < MBOX_NUM; ++i) {
+        if (process->mbox_refs[i] != 0) {
+            mbox_drop_refs(&mboxes[i], process->mbox_refs[i]);
+            process->mbox_refs[i] = 0;
+        }
+    }
+}
+
 void do_mbox_close(int mbox_idx)
 {
-    /* P3 评审补丁：handle 来自用户态，先验界再索引 */
     if (mbox_idx < 0 || mbox_idx >= MBOX_NUM)
         return;
-    mailbox_t *m = &mboxes[mbox_idx];
 
     uint64_t sstatus = irq_save();
     FINE_LOCK(&sync_lock);
-    if (m->name[0] != '\0' && m->refcount > 0 && --m->refcount == 0) {
-        /* 引用计数归零才真正释放。能走到这里说明没有其他持有者，
-         * 也就不可能有阻塞者——阻塞者必然还持有该信箱的引用。 */
-        m->name[0] = '\0';
-        m->head = m->tail = m->count = 0;
+    FINE_LOCK(&sched_lock);
+    pcb_t *process = find_pcb_by_pid(current_running->pid);
+    if (process && process->mbox_refs[mbox_idx] > 0) {
+        --process->mbox_refs[mbox_idx];
+        mbox_drop_refs(&mboxes[mbox_idx], 1);
     }
+    FINE_UNLOCK(&sched_lock);
     FINE_UNLOCK(&sync_lock);
     irq_restore(sstatus);
 }
@@ -610,6 +646,7 @@ int do_mbox_send(int mbox_idx, void *msg, int msg_length)
 
     mailbox_t *m = &mboxes[mbox_idx];
     int blocked = 0;
+    uint64_t generation = 0;
 
     /* 单条比整个缓冲还大：剩余空间永远凑不够，直接拒绝（测试不会出现）。
      *   评审补丁：负长度会绕过判据并反向腐蚀 m->count（send 减），一并拒绝。 */
@@ -626,6 +663,13 @@ int do_mbox_send(int mbox_idx, void *msg, int msg_length)
 
         /* 阻塞判据（任务书 §4.5 原文）：msg_length > 剩余空间。
          * 注意是严格大于——恰好放得下不算阻塞。 */
+        if (current_running->killed || m->refcount == 0 ||
+            (blocked && generation != m->generation)) {
+            FINE_UNLOCK(&sched_lock);
+            FINE_UNLOCK(&sync_lock);
+            irq_restore(sstatus);
+            return -1;
+        }
         if (msg_length <= MAX_MBOX_LENGTH - m->count) {
             for (int i = 0; i < msg_length; ++i) {
                 m->buffer[m->tail] = ((char *)msg)[i];
@@ -646,6 +690,7 @@ int do_mbox_send(int mbox_idx, void *msg, int msg_length)
         /* 空间不足：记下 blocked、挂到发送等待队列，醒来回循环重查
          *   （block_on_queue 内部放两锁、恢复中断后才让出） */
         blocked = 1;
+        generation = m->generation;
         block_on_queue(&m->send_wait, sstatus);
     }
 }
@@ -658,6 +703,7 @@ int do_mbox_recv(int mbox_idx, void *msg, int msg_length)
 
     mailbox_t *m = &mboxes[mbox_idx];
     int blocked = 0;
+    uint64_t generation = 0;
 
     /* 评审补丁：负长度会绕过判据并反向腐蚀 m->count（recv 增），一并拒绝 */
     if (msg_length <= 0 || msg_length > MAX_MBOX_LENGTH)
@@ -672,6 +718,13 @@ int do_mbox_recv(int mbox_idx, void *msg, int msg_length)
         /* 字节流语义：凑够 msg_length 字节才整段取走。
          * server 对一次 send 分两次 recv（先 12B 的 MsgHeader_t、再正文），
          * 靠的就是"不到量就继续等"——先到的字节先出（FIFO）。 */
+        if (current_running->killed || m->refcount == 0 ||
+            (blocked && generation != m->generation)) {
+            FINE_UNLOCK(&sched_lock);
+            FINE_UNLOCK(&sync_lock);
+            irq_restore(sstatus);
+            return -1;
+        }
         if (m->count >= msg_length) {
             for (int i = 0; i < msg_length; ++i) {
                 ((char *)msg)[i] = m->buffer[m->head];
@@ -690,6 +743,7 @@ int do_mbox_recv(int mbox_idx, void *msg, int msg_length)
         }
 
         blocked = 1;
+        generation = m->generation;
         block_on_queue(&m->recv_wait, sstatus);
     }
 }

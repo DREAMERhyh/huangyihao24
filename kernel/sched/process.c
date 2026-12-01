@@ -56,7 +56,7 @@ static int is_idle_pcb(pcb_t *t)
     return t->pid == 0;
 }
 
-static pcb_t *find_pcb_by_pid(pid_t pid)
+pcb_t *find_pcb_by_pid(pid_t pid)
 {
     if (pid == 0)
         return &pid0_pcb[get_current_cpu_id()];   /* pid0：返回本核的 idle */
@@ -346,6 +346,7 @@ pid_t do_exec(char *name, int argc, char **argv, uint64_t mask)
     task->tid = task->pid;
     task->is_thread = 0;
     task->thread_count = 1;
+    memset(task->mbox_refs, 0, sizeof(task->mbox_refs));
     task->killed = 0;
     task->pgdir = pgdir;
     strcpy(task->name, kname);
@@ -542,8 +543,9 @@ void do_exit(void)
 
     /* 运行中的线程仍使用这张页表。调度器切走后完成回收和 waitpid 唤醒。 */
     pcb_t *main_task = find_pcb_by_pid(task->pid);
-    if (main_task != 0 && main_task->thread_count > 0)
-        main_task->thread_count--;
+    if (main_task != 0 && main_task->thread_count > 0 &&
+        --main_task->thread_count == 0)
+        mbox_close_all_locked(main_task);
 
     /* ★ 内核栈不在这里归还：本任务此刻还
      *   踩着自己的内核栈执行——下面还有调度决策、M 态定时器和 switch_to。
@@ -625,6 +627,7 @@ int do_kill(pid_t pid)
 
     /* 整个线程组都已置终态。若仍在核上运行，调度器在最后一次切走时
      * 收回页表及资源，并唤醒 waitpid 等待者。 */
+    mbox_close_all_locked(main_task);
     main_task->thread_count = 0;
     reap_exited_process(pid);
     ret = 1;
