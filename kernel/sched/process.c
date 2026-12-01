@@ -329,26 +329,18 @@ pid_t do_exec(char *name, int argc, char **argv, uint64_t mask)
         goto fail_pcb;
     ptr_t kstack_top = kstack_base + PAGE_SIZE;
 
-    /* ⑤ 用户栈：固定映射 USER_STACK_ADDR 以下的 8 页。
-     *   页表里的用户页由 free_user_pgdir 统一回收。 */
-    uintptr_t stack_top_kva = 0;
-    for (int p = 0; p < USER_STACK_PAGES; ++p) {
-        uintptr_t va = USER_STACK_ADDR - (uintptr_t)(p + 1) * PAGE_SIZE;
-        uintptr_t kva = map_user_page(va, pgdir,
-                                      _PAGE_READ | _PAGE_WRITE | _PAGE_EXEC);
-        if (kva == 0)
-            goto fail_stack;
-        /* kva 是 va（= USER_STACK_ADDR-PAGE_SIZE）对应的页首 KVA；
-         * 参数区以 USER_STACK_ADDR 为基准，所以基准 KVA 要 +PAGE_SIZE。 */
-        if (p == 0)
-            stack_top_kva = kva + PAGE_SIZE;
-    }
+    /* ⑤ 启动时只映射参数所在的栈顶页，下面的页由缺页处理按需分配。
+     * 先映射栈顶再预分配低地址页，可能在参数拷贝前换出栈顶页。 */
+    uintptr_t stack_page_kva = map_user_page(USER_STACK_ADDR - PAGE_SIZE, pgdir,
+                                             _PAGE_READ | _PAGE_WRITE | _PAGE_EXEC);
+    if (stack_page_kva == 0)
+        goto fail_stack;
 
     /* ⑥ 参数打包进新进程用户栈（内核通过直接映射写） */
     uint64_t argv_va = 0;
     uintptr_t user_sp_init = USER_STACK_ADDR;
     if (argc > 0 && argv != 0) {
-        if (!pack_args(USER_STACK_ADDR, stack_top_kva, argc, argv,
+        if (!pack_args(USER_STACK_ADDR, stack_page_kva + PAGE_SIZE, argc, argv,
                        &argv_va, &user_sp_init))
             goto fail_stack;
     }
