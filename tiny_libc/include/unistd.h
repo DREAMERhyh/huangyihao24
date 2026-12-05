@@ -76,6 +76,8 @@ int sys_net_send(void *txpacket, int length);
 /* rxbuffer 为每帧预留 2048 字节，pkt_lens 至少有 pkt_num 项。
  * 帧紧密拼接。成功返回总字节数，出错返回 -1。 */
 int sys_net_recv(void *rxbuffer, int pkt_num, int *pkt_lens);
+/* port 为 50001、58688 或 0（未取走的原始帧）。 */
+int sys_net_recv_port(void *rxbuffer, int pkt_num, int *pkt_lens, int port);
 /************************************************************/
 
 #endif

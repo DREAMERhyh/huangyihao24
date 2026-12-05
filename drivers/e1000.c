@@ -2,6 +2,7 @@
 #include <os/lock.h>
 #include <os/mm.h>
 #include <os/net.h>
+#include <os/string.h>
 #include <os/time.h>
 
 // E1000 Registers Base Pointer
@@ -197,8 +198,8 @@ bool e1000_rx_ready(void)
 
 /**
  * e1000_poll - Receive packet through e1000 net device
- * @param rxbuffer - 用户态的输出缓冲区
- * @return 收到的字节数。无可交付的帧返回 0，设备或用户地址出错返回 -1。
+ * @param rxbuffer - 内核态帧缓冲区，至少 RX_PKT_SIZE 字节
+ * @return 有效帧的字节数。空环返回 0，丢弃异常描述符或设备不可用返回 -1。
  **/
 int e1000_poll(void *rxbuffer)
 {
@@ -223,7 +224,10 @@ int e1000_poll(void *rxbuffer)
                            E1000_RXD_ERR_CXE | E1000_RXD_ERR_RXE;
     if (end_of_packet && !rx_discarding && !(desc->errors & frame_errors) &&
         length >= sizeof(struct ethhdr) && length <= RX_PKT_SIZE) {
-        received = copy_to_user(rxbuffer, rx_pkt_buffer[slot], length) ? length : -1;
+        memcpy(rxbuffer, rx_pkt_buffer[slot], length);
+        received = length;
+    } else {
+        received = -1;
     }
     rx_discarding = !end_of_packet;
 

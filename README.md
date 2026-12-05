@@ -1,6 +1,6 @@
 # UCAS 操作系统研讨课 Project 5 · 设备驱动
 
-默认构建 Project5 镜像，包含 `fly`、`send`、`recv` 和 `recv2`。任务三由网卡中断唤醒等待描述符的发送、接收任务。
+默认构建 Project5 镜像，包含 `fly`、`send`、`recv`、`recv2` 和 `recv_ports`。任务三由网卡中断唤醒等待描述符的任务，任务四在接收中断中按 TCP 目的端口分流。
 
 ## 任务一 · 开发板发包验收
 
@@ -20,6 +20,12 @@
 1. 双核启动后确认串口显示 `E1000 IRQ ready (PLIC ID 3)`。在板上执行 `exec fly &`、`exec recv2 -n72 -l80 -c &` 和 `ps`，观察接收任务等待期间 `fly` 仍能运行。
 2. 使用课程工具复测 `send 72`，核对总字节数和末帧。也可在板上启动 `recv2 -n1 -l80 -c` 后只发 1 帧，验证低于 `RXDMT0` 半环阈值的一帧能够交付。
 3. 在虚拟机直连网口（如 `enp0s8`）运行 `sudo tcpdump -ni enp0s8 'ether src 00:0a:35:00:1e:53 and udp dst port 50000'`，在板上执行 `exec send`，核对 128 帧。`sys_net_send` 返回已提交 DMA 的字节数，网线上实际发出的帧以抓包为准。
+
+## 任务四 · 开发板双端口监听
+
+1. 双核启动后运行 `exec recv_ports &`。它同时创建两个线程，分别显示 `P5 PORT 50001 WAIT` 和 `P5 PORT 58688 WAIT`。此时可以运行 `ps` 查看两个线程的阻塞状态。
+2. 在课程工具目录执行 `sudo ./pktRxTx -m 1 -t 8000`，选板卡直连网口，再输入 `send 96`。课程工具会随机选择 TCP 目的端口。可以在虚拟机抓包，分别统计两个端口的样例数量。
+3. 每个线程核对自己收到的每帧端口并记录进度，最后应显示 `P5 PORTS PASS 50001=24 58688=24`。同一系统调用的三参数用户接口仍可接收未被其它调用取走的原始帧。四参数接口 `sys_net_recv_port` 支持端口 50001、58688 和不按端口过滤的 0。
 
 在本分支按下文回归 Project4 时，给 `make sd-image` 和 `make floppy` 加上 `PROJECT_IDX=4 DIR_BUILD=build/p4`，用独立目录构建和烧录 Project4 测试镜像。
 

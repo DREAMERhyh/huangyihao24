@@ -302,7 +302,12 @@ int sys_net_send(void *txpacket, int length)
 
 int sys_net_recv(void *rxbuffer, int pkt_num, int *pkt_lens)
 {
+    return sys_net_recv_port(rxbuffer, pkt_num, pkt_lens, 0);
+}
+
+int sys_net_recv_port(void *rxbuffer, int pkt_num, int *pkt_lens, int port)
+{
     return (int)invoke_syscall(SYSCALL_NET_RECV, (long)rxbuffer, pkt_num,
-                               (long)pkt_lens, IGNORE, IGNORE);
+                               (long)pkt_lens, port, IGNORE);
 }
 /************************************************************/
