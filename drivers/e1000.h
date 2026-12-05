@@ -44,25 +44,25 @@
 static inline void
 e1000_write_reg(volatile void *addr, uint32_t reg, uint32_t val)
 {
-    writel(val, (uint8_t *)addr + reg);
+    writel(val, (volatile uint8_t *)addr + reg);
 }
 
 static inline uint32_t
 e1000_read_reg(volatile void *addr, uint32_t reg)
 {
-    return readl((uint8_t *)addr + reg);
+    return readl((volatile uint8_t *)addr + reg);
 }
 
 static inline void
 e1000_write_reg_array(volatile void *addr, uint32_t reg, uint32_t offset, uint32_t val)
 {
-    writel(val, (uint8_t *)addr + reg + (offset << 2));
+    writel(val, (volatile uint8_t *)addr + reg + (offset << 2));
 }
 
 static inline uint32_t
 e1000_read_reg_array(volatile void *addr, uint32_t reg, uint32_t offset)
 {
-    return readl((uint8_t *)addr + reg + (offset << 2));
+    return readl((volatile uint8_t *)addr + reg + (offset << 2));
 }
 
 /* Receive Descriptor */
@@ -437,7 +437,7 @@ extern volatile uint8_t *e1000;
 
 /* E1000 Function Definitions */
 void e1000_init(void);
-int e1000_transmit(void *txpacket, int length);
+int e1000_transmit(const void *txpacket, int length);
 int e1000_poll(void *rxbuffer);
 
 #endif  // !_E1000_HW_H_

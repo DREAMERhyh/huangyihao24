@@ -1,6 +1,13 @@
 # UCAS 操作系统研讨课 Project 5 · 设备驱动
 
-默认构建 Project5 镜像，包含 `fly`、`send`、`recv` 和 `recv2`。网卡收发和中断接口保留课程起始代码中的 TODO。课程 QEMU 的网络入口是 `make run-net` 和 `make debug-net`。
+默认构建 Project5 镜像，包含 `fly`、`send`、`recv` 和 `recv2`。当前验收范围为任务一的网卡初始化和轮询发包。
+
+## 任务一 · 开发板发包验收
+
+1. 把烧录好的 SD 卡插入开发板，用 Micro-USB 接串口，再用网线直连开发板 RJ45 和电脑的以太网口。电脑端链路速度与双工保持自动协商，确认链路灯亮。
+2. 按下文的双核启动方式进入 `bbl(NutShell) >`，执行 `loadbootm`。串口应看到 `E1000 TX ready` 和系统 shell。
+3. 在 Windows 的 Wireshark 中选择直连开发板的以太网接口并开始抓包，使用显示过滤器 `eth.src == 00:0a:35:00:1e:53 && udp.dstport == 50000`。板上执行 `exec send`，应看到 `P5 TX PASS 128/128`，同时抓到 128 个测试帧，UDP 数据末字节为 1 到 128 的序号。
+4. 执行 `exec fly &`，观察飞行程序，然后再执行一次 `exec send`，核对同样的串口输出和本轮抓包计数。
 
 在本分支按下文回归 Project4 时，给 `make sd-image` 和 `make floppy` 加上 `PROJECT_IDX=4 DIR_BUILD=build/p4`，用独立目录构建和烧录 Project4 测试镜像。
 

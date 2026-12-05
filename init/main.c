@@ -10,9 +10,12 @@
 #include <os/task.h>
 #include <os/string.h>
 #include <os/mm.h>
+#include <os/ioremap.h>
+#include <os/net.h>
 #include <os/time.h>
 #include <sys/syscall.h>
 #include <screen.h>
+#include <e1000.h>
 #include <printk.h>
 #include <assert.h>
 #include <type.h>
@@ -168,6 +171,8 @@ static void init_syscall(void)
     syscall[SYSCALL_SHM_DT]         = (long (*)())shm_page_dt;
     syscall[SYSCALL_PTHREAD_CREATE] = (long (*)())do_pthread_create;
     syscall[SYSCALL_PTHREAD_JOIN]   = (long (*)())do_pthread_join;
+
+    syscall[SYSCALL_NET_SEND]       = (long (*)())do_net_send;
 }
 /************************************************************/
 
@@ -242,6 +247,11 @@ int main(uint64_t boot_cpu)
     // 的 sched_lock 等域锁这时必须已经初始化（不能靠 BSS 零值碰巧可用）。
     smp_init();
 
+    /* shell 创建时会复制内核根页表的高半区，先把网卡 MMIO 放进去。 */
+    uintptr_t ethernet_pa = bios_read_fdt(ETHERNET_ADDR);
+    if (ethernet_pa)
+        e1000 = ioremap(ethernet_pa, 8 * NORMAL_PAGE_SIZE);
+
     // Init Process Control Blocks |•'-'•) ✧
     init_pcb();
     printk("> [INIT] PCB initialization succeeded.\n");
@@ -257,6 +267,13 @@ int main(uint64_t boot_cpu)
     // Init interrupt (^_^)
     init_exception();
     printk("> [INIT] Interrupt processing initialization succeeded.\n");
+
+    if (e1000) {
+        e1000_init();
+        printk("> [INIT] E1000 TX ready.\n");
+    } else {
+        printk("> [INIT] E1000 MMIO unavailable.\n");
+    }
 
     // Init system call table (0_0)
     init_syscall();
