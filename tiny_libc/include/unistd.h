@@ -70,6 +70,10 @@ void sys_shmpagedt(void *addr);
 long sys_pthread_create(void (*entry)(void*, void*),
                         void (*start_routine)(void*), void *arg);
 int  sys_pthread_join(pthread_t tid);
+
+/* P5：网卡收发 */
+int sys_net_send(void *txpacket, int length);
+int sys_net_recv(void *rxbuffer, int pkt_num, int *pkt_lens);
 /************************************************************/
 
 #endif

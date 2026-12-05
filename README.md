@@ -1,3 +1,9 @@
+# UCAS 操作系统研讨课 Project 5 · 设备驱动
+
+默认构建 Project5 镜像，包含 `fly`、`send`、`recv` 和 `recv2`。网卡收发和中断接口保留课程起始代码中的 TODO。课程 QEMU 的网络入口是 `make run-net` 和 `make debug-net`。
+
+在本分支按下文回归 Project4 时，给 `make sd-image` 和 `make floppy` 加上 `PROJECT_IDX=4 DIR_BUILD=build/p4`，用独立目录构建和烧录 Project4 测试镜像。
+
 # UCAS 操作系统研讨课 Project 4 · C-Core 现场验收
 
 基线 `78f95fb` 曾在课程 PYNQ 开发板上以 `loadbootm` 双核模式完成五项测试。后来的六页配置也有 `p4_mix`、`consensus`、`swap` 的板测记录，见[六页上限排查报告](log/P4-六页上限故障排查报告.md)。本次提交的镜像仍待上板复测。更换源码后，先按第四节重新构建、烧录，再从第一节开始。

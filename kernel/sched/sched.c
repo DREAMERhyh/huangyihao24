@@ -184,7 +184,7 @@ static void schedule(int timer_tick)
     check_sleeping();
 
     /************************************************************/
-    /* Do not touch this comment. Reserved for future projects. */
+    // TODO: [p5-task3] Check send/recv queue to unblock PCBs
     /************************************************************/
 
     /* 任务1：时间片轮转（RR）。

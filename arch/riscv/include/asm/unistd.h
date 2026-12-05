@@ -49,4 +49,8 @@
 #define SYSCALL_PTHREAD_CREATE 60
 #define SYSCALL_PTHREAD_JOIN 61
 
+/* P5：网卡收发 */
+#define SYSCALL_NET_SEND 63
+#define SYSCALL_NET_RECV 64
+
 #endif
