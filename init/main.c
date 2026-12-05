@@ -173,6 +173,7 @@ static void init_syscall(void)
     syscall[SYSCALL_PTHREAD_JOIN]   = (long (*)())do_pthread_join;
 
     syscall[SYSCALL_NET_SEND]       = (long (*)())do_net_send;
+    syscall[SYSCALL_NET_RECV]       = (long (*)())do_net_recv;
 }
 /************************************************************/
 
@@ -271,6 +272,7 @@ int main(uint64_t boot_cpu)
     if (e1000) {
         e1000_init();
         printk("> [INIT] E1000 TX ready.\n");
+        printk("> [INIT] E1000 RX ready.\n");
     } else {
         printk("> [INIT] E1000 MMIO unavailable.\n");
     }

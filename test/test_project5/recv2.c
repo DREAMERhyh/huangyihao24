@@ -12,12 +12,12 @@
 #include <stdlib.h>
 
 #define MAX_RECV_CNT 256
-#define RX_PKT_SIZE 200
+#define RX_PKT_SIZE 2048
 
-static uint32_t recv_buffer[MAX_RECV_CNT * RX_PKT_SIZE];
+static uint8_t recv_buffer[MAX_RECV_CNT * RX_PKT_SIZE];
 static int recv_length[MAX_RECV_CNT];
 
-int len_lim = RX_PKT_SIZE;      /* Max printing length */
+int len_lim = 200;              /* Max printing length */
 int flag_char = 0;              /* Whether display as `char` */
 int recv_cnt = 32;              /* Number of packets to be received once */
 
@@ -47,6 +47,10 @@ int main(int argc, char *argv[])
         printf("[RECV] start recv(%d): ", recv_cnt);
 
         int ret = sys_net_recv(recv_buffer, recv_cnt, recv_length);
+        if (ret < 0) {
+            printf("receive failed\n");
+            return 1;
+        }
         printf("%d, iteration = %d\n", ret, iteration++);
         char *curr = (char *)recv_buffer;
         char *next = curr;

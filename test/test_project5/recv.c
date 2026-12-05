@@ -4,9 +4,9 @@
 #include <string.h>
 
 #define MAX_RECV_CNT 32
-#define RX_PKT_SIZE 200
+#define RX_PKT_SIZE 2048
 
-static uint32_t recv_buffer[MAX_RECV_CNT * RX_PKT_SIZE];
+static uint8_t recv_buffer[MAX_RECV_CNT * RX_PKT_SIZE];
 static int recv_length[MAX_RECV_CNT];
 
 int main(void)
@@ -20,6 +20,10 @@ int main(void)
         printf("[RECV] start recv(%d): ", MAX_RECV_CNT);
 
         int ret = sys_net_recv(recv_buffer, MAX_RECV_CNT, recv_length);
+        if (ret < 0) {
+            printf("receive failed\n");
+            return 1;
+        }
         printf("%d, iteration = %d\n", ret, iteration++);
         char *curr = (char *)recv_buffer;
         for (int i = 0; i < MAX_RECV_CNT; ++i) {

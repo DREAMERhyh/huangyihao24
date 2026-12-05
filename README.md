@@ -1,6 +1,6 @@
 # UCAS 操作系统研讨课 Project 5 · 设备驱动
 
-默认构建 Project5 镜像，包含 `fly`、`send`、`recv` 和 `recv2`。当前验收范围为任务一的网卡初始化和轮询发包。
+默认构建 Project5 镜像，包含 `fly`、`send`、`recv` 和 `recv2`。任务一和任务二分别通过轮询发送、接收以太网帧。
 
 ## 任务一 · 开发板发包验收
 
@@ -8,6 +8,12 @@
 2. 按下文的双核启动方式进入 `bbl(NutShell) >`，执行 `loadbootm`。串口应看到 `E1000 TX ready` 和系统 shell。
 3. 在 Windows 的 Wireshark 中选择直连开发板的以太网接口并开始抓包，使用显示过滤器 `eth.src == 00:0a:35:00:1e:53 && udp.dstport == 50000`。板上执行 `exec send`，应看到 `P5 TX PASS 128/128`，同时抓到 128 个测试帧，UDP 数据末字节为 1 到 128 的序号。
 4. 执行 `exec fly &`，观察飞行程序，然后再执行一次 `exec send`，核对同样的串口输出和本轮抓包计数。
+
+## 任务二 · 开发板收包验收
+
+1. 用同一套直连网线和串口启动板卡，确认 `E1000 RX ready`。在板上执行 `exec fly &` 和 `exec recv2 -n72 -l80 -c`。`exec recv` 可做每轮 32 帧的基础检查。
+2. 从连接板卡的网口发出至少 72 帧，单播目的地址为 `00:0a:35:00:1e:53`。有课程的 `pktRxTx` 时，运行 `sudo ./pktRxTx -m 1`，按提示选中直连网卡并输入 `send 72`。
+3. 核对 `recv2` 的接收字节数与帧内容。72 帧跨过 64 项接收环，等待帧到来时 `fly` 和 shell 后台任务仍可运行。
 
 在本分支按下文回归 Project4 时，给 `make sd-image` 和 `make floppy` 加上 `PROJECT_IDX=4 DIR_BUILD=build/p4`，用独立目录构建和烧录 Project4 测试镜像。
 

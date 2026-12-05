@@ -9,20 +9,26 @@ volatile uint8_t *e1000;  // use virtual memory address
 
 // E1000 Tx & Rx Descriptors
 static struct e1000_tx_desc tx_desc_array[TXDESCS] __attribute__((aligned(128)));
-static struct e1000_rx_desc rx_desc_array[RXDESCS] __attribute__((aligned(16)));
+static struct e1000_rx_desc rx_desc_array[RXDESCS] __attribute__((aligned(128)));
 
 // E1000 Tx & Rx packet buffer
 static char tx_pkt_buffer[TXDESCS][TX_PKT_SIZE] __attribute__((aligned(PAGE_SIZE)));
-static char rx_pkt_buffer[RXDESCS][RX_PKT_SIZE];
+static char rx_pkt_buffer[RXDESCS][RX_PKT_SIZE] __attribute__((aligned(PAGE_SIZE)));
 
 // Fixed Ethernet MAC Address of E1000
 static const uint8_t enetaddr[6] = {0x00, 0x0a, 0x35, 0x00, 0x1e, 0x53};
 
 _Static_assert(sizeof(struct e1000_tx_desc) == 16, "E1000 Tx descriptor size");
 _Static_assert(sizeof(tx_desc_array) % 128 == 0, "E1000 TDLEN alignment");
+_Static_assert(sizeof(struct e1000_rx_desc) == 16, "E1000 Rx descriptor size");
+_Static_assert(sizeof(rx_desc_array) % 128 == 0, "E1000 RDLEN alignment");
+_Static_assert(RX_PKT_SIZE == 2048, "E1000 receive buffer size must match RCTL");
 
 static spin_lock_t tx_lock;
 static unsigned int tx_tail;
+static spin_lock_t rx_lock;
+static unsigned int rx_next;
+static bool rx_discarding;
 
 /**
  * e1000_reset - Reset Tx and Rx Units; mask and clear all interrupts.
@@ -85,15 +91,30 @@ static void e1000_configure_tx(void)
  **/
 static void e1000_configure_rx(void)
 {
-    /* TODO: [p5-task2] Set e1000 MAC Address to RAR[0] */
+    /* RAR[0] 由相邻的 RAL0 和 RAH0 组成，最低字节放 MAC 的首字节。 */
+    uint32_t ral = (uint32_t)enetaddr[0] | ((uint32_t)enetaddr[1] << 8) |
+                   ((uint32_t)enetaddr[2] << 16) | ((uint32_t)enetaddr[3] << 24);
+    uint32_t rah = (uint32_t)enetaddr[4] | ((uint32_t)enetaddr[5] << 8) | E1000_RAH_AV;
+    e1000_write_reg_array(e1000, E1000_RA, 0, ral);
+    e1000_write_reg_array(e1000, E1000_RA, 1, rah);
 
-    /* TODO: [p5-task2] Initialize rx descriptors */
+    for (unsigned int i = 0; i < RXDESCS; ++i) {
+        rx_desc_array[i] = (struct e1000_rx_desc){
+            .addr = kva2pa((uintptr_t)rx_pkt_buffer[i]),
+        };
+    }
+    local_flush_dcache();
 
-    /* TODO: [p5-task2] Set up the Rx descriptor base address and length */
-
-    /* TODO: [p5-task2] Set up the HW Rx Head and Tail descriptor pointers */
-
-    /* TODO: [p5-task2] Program the Receive Control Register */
+    uintptr_t ring_pa = kva2pa((uintptr_t)rx_desc_array);
+    e1000_write_reg(e1000, E1000_RDBAL, (uint32_t)ring_pa);
+    e1000_write_reg(e1000, E1000_RDBAH, (uint32_t)(ring_pa >> 32));
+    e1000_write_reg(e1000, E1000_RDLEN, sizeof(rx_desc_array));
+    e1000_write_reg(e1000, E1000_RDH, 0);
+    e1000_write_reg(e1000, E1000_RDT, RXDESCS - 1);
+    rx_next = 0;
+    rx_discarding = false;
+    e1000_write_reg(e1000, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM |
+                    E1000_RCTL_SZ_2048 | E1000_RCTL_SECRC);
 
     /* TODO: [p5-task4] Enable RXDMT0 Interrupt */
 }
@@ -104,6 +125,7 @@ static void e1000_configure_rx(void)
 void e1000_init(void)
 {
     spin_lock_init(&tx_lock);
+    spin_lock_init(&rx_lock);
 
     /* Reset E1000 Tx & Rx Units; mask & clear all interrupts */
     e1000_reset();
@@ -164,12 +186,42 @@ out:
 
 /**
  * e1000_poll - Receive packet through e1000 net device
- * @param rxbuffer - The address of buffer to store received packet
- * @return - Length of received packet
+ * @param rxbuffer - 用户态的输出缓冲区
+ * @return 收到的字节数。无可交付的帧返回 0，设备或用户地址出错返回 -1。
  **/
 int e1000_poll(void *rxbuffer)
 {
-    /* TODO: [p5-task2] Receive one packet and put it into rxbuffer */
+    if (!e1000)
+        return -1;
 
-    return 0;
+    int received = 0;
+    spin_lock_acquire(&rx_lock);
+
+    unsigned int slot = rx_next;
+    volatile struct e1000_rx_desc *desc = &rx_desc_array[slot];
+    local_flush_dcache();
+    uint8_t status = desc->status;
+    if (!(status & E1000_RXD_STAT_DD))
+        goto out;
+    rmb();
+
+    /* 普通以太网帧装在一个 2048 字节的缓冲区里。遇到分片时整帧丢弃。 */
+    bool end_of_packet = (status & E1000_RXD_STAT_EOP) != 0;
+    uint16_t length = desc->length;
+    uint8_t frame_errors = E1000_RXD_ERR_CE | E1000_RXD_ERR_SE | E1000_RXD_ERR_SEQ |
+                           E1000_RXD_ERR_CXE | E1000_RXD_ERR_RXE;
+    if (end_of_packet && !rx_discarding && !(desc->errors & frame_errors) &&
+        length >= sizeof(struct ethhdr) && length <= RX_PKT_SIZE) {
+        received = copy_to_user(rxbuffer, rx_pkt_buffer[slot], length) ? length : -1;
+    }
+    rx_discarding = !end_of_packet;
+
+    /* 清掉硬件回写的字段，在推进尾指针之前归还描述符。 */
+    *desc = (struct e1000_rx_desc){ .addr = desc->addr };
+    local_flush_dcache();
+    e1000_write_reg(e1000, E1000_RDT, slot);
+    rx_next = (slot + 1) % RXDESCS;
+out:
+    spin_lock_release(&rx_lock);
+    return received;
 }

@@ -5,6 +5,7 @@
 #include <os/time.h>
 #include <os/mm.h>
 #include <os/kernel.h>
+#include <os/net.h>
 #include <screen.h>
 #include <printk.h>
 #include <assert.h>
@@ -184,7 +185,9 @@ static void schedule(int timer_tick)
     check_sleeping();
 
     /************************************************************/
-    // TODO: [p5-task3] Check send/recv queue to unblock PCBs
+    /* P5 任务二用时钟节拍唤醒等包的任务，任务恢复时再读 RX 描述符。 */
+    if (timer_tick)
+        net_wake_rx_pollers();
     /************************************************************/
 
     /* 任务1：时间片轮转（RR）。
