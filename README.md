@@ -1,31 +1,48 @@
 # UCAS 操作系统研讨课 Project 5 · 设备驱动
 
-默认构建 Project5 镜像，包含 `fly`、`send`、`recv`、`recv2` 和 `recv_ports`。任务三由网卡中断唤醒等待描述符的任务，任务四在接收中断中按 TCP 目的端口分流。
+## 真板构建、烧录与启动
+
+在课程虚拟机的 `Project5` 工作目录操作。网线直连开发板和电脑，虚拟机通过桥接网口 `enp0s8` 发包和抓包。将开发板的 USB 串口接入虚拟机。
+
+1. 将 SD 卡插入读卡器并接入虚拟机，运行 `make floppy`。这条命令会自动构建默认大锁镜像、烧录并逐字节回读。
+2. 看到 `SD 镜像回读一致` 后，把卡插回开发板并开机，在虚拟机运行 `make minicom`。
+3. 在串口的 `bbl(NutShell) >` 提示符输入 `loadbootm`。启动后应看到 `E1000 TX ready`、`E1000 RX ready`、`E1000 IRQ ready (PLIC ID 3)` 和 `root@UCAS_OS:`。
 
 ## 任务一 · 开发板发包验收
 
-1. 把烧录好的 SD 卡插入开发板，用 Micro-USB 接串口，再用网线直连开发板 RJ45 和电脑的以太网口。电脑端链路速度与双工保持自动协商，确认链路灯亮。
-2. 按下文的双核启动方式进入 `bbl(NutShell) >`，执行 `loadbootm`。串口应看到 `E1000 TX ready` 和系统 shell。
-3. 在 Windows 的 Wireshark 中选择直连开发板的以太网接口并开始抓包，使用显示过滤器 `eth.src == 00:0a:35:00:1e:53 && udp.dstport == 50000`。板上执行 `exec send`，应看到 `P5 TX PASS 128/128`，同时抓到 128 个测试帧，UDP 数据末字节为 1 到 128 的序号。
-4. 执行 `exec fly &`，观察飞行程序，然后再执行一次 `exec send`，核对同样的串口输出和本轮抓包计数。
+1. 在虚拟机另开一个终端，先开始抓包。
+
+   ```bash
+   sudo tcpdump -ni enp0s8 -B 8192 -c 128 -XX 'ether src 00:0a:35:00:1e:53 and udp dst port 50000'
+   ```
+
+2. 在板上串口运行 `exec send`。串口应显示 `P5 TX PASS 128/128`，虚拟机应抓到 128 帧，UDP 数据末字节依次为十六进制的 `01` 到 `80`。
+3. 在串口运行 `exec fly &`，重新开始抓包，再运行 `exec send`。飞行动画应继续，串口和抓包结果与上一轮一致。记下串口显示的 `fly` PID，测完用 `kill` 加该 PID 结束它。
 
 ## 任务二 · 开发板收包验收
 
-1. 用同一套直连网线和串口启动板卡，确认 `E1000 RX ready`。在板上执行 `exec fly &` 和 `exec recv2 -n72 -l80 -c`。`exec recv` 可做每轮 32 帧的基础检查。
-2. 在 Linux 上运行课程工具 `sudo ./pktRxTx -m 1`，按提示选中直连网卡并输入 `send 72`。可从课程 GitLab 的 [pktRxTx 源码](http://8.152.206.202/ucas-os/os-202601-code/-/tree/21176d16a9d96f2ef6d1b441dbc7c13e6965f4bc/tools/pkt-rx-tx-master) 取得 Linux 版本，在 `pktRxTx-Linux` 目录用 `libpcap-dev` 和 `make` 编译。
-3. 核对 `recv2` 的接收字节数与帧内容。72 帧跨过 64 项接收环，等待帧到来时 `fly` 和 shell 后台任务仍可运行。
+在虚拟机的课程工具目录运行 `sudo ./pktRxTx -m 1 -t 8000`，按提示选择 `enp0s8`。以下 `send` 命令输入 `pktRxTx`，`exec`、`ps` 和 `kill` 输入板上串口。后续接收用例使用同一工具。
+
+1. 在板上运行 `exec recv &`，等它开始等待，再从工具发送 `send 32`。预期接收 32 帧、2262 字节，最后一帧对应 `Requests: 31(^_^)`，以十六进制显示。测完按串口给出的 PID 结束 `recv`。
+2. 在板上依次运行 `exec fly &` 和 `exec recv2 -n72 -l80 -c &`，再从工具发送 `send 72`。预期接收 72 帧、5102 字节，最后一帧显示 `Requests: 71(^_^)`。这组数据跨过 64 项接收环，接收期间飞行动画应继续。测完结束两个后台程序。
+
+原始接收也会计入链路上的 DHCP 广播。若混入广播导致字节数不符，等链路安静后重跑该组。课程工具可从 [pktRxTx 源码](http://8.152.206.202/ucas-os/os-202601-code/-/tree/21176d16a9d96f2ef6d1b441dbc7c13e6965f4bc/tools/pkt-rx-tx-master) 获取，在 `pktRxTx-Linux` 目录下用 `libpcap-dev` 和 `make` 编译。
 
 ## 任务三 · 开发板中断收发验收
 
-1. 双核启动后确认串口显示 `E1000 IRQ ready (PLIC ID 3)`。在板上执行 `exec fly &`、`exec recv2 -n72 -l80 -c &` 和 `ps`，观察接收任务等待期间 `fly` 仍能运行。
-2. 使用课程工具复测 `send 72`，核对总字节数和末帧。也可在板上启动 `recv2 -n1 -l80 -c` 后只发 1 帧，验证低于 `RXDMT0` 半环阈值的一帧能够交付。
-3. 在虚拟机直连网口（如 `enp0s8`）运行 `sudo tcpdump -ni enp0s8 'ether src 00:0a:35:00:1e:53 and udp dst port 50000'`，在板上执行 `exec send`，核对 128 帧。`sys_net_send` 返回已提交 DMA 的字节数，网线上实际发出的帧以抓包为准。
+1. 确认启动时显示 `E1000 IRQ ready (PLIC ID 3)`。在板上运行 `exec fly &`、`exec recv2 -n72 -l80 -c &` 和 `ps`。发包前，接收任务应处于 `BLOCKED`，`fly` 仍能运行。
+2. 在工具中输入 `send 72`，接收任务应醒来并打印 5102 字节和末帧 `Requests: 71(^_^)`。结束这轮接收任务后，运行 `exec recv2 -n1 -l80 -c &`，再输入 `send 1`。预期显示接收 70 字节和 `Requests: 0(^_^)`，验证低于 `RXDMT0` 半环阈值时的交付。测完结束接收程序和 `fly`。
+3. 按任务一的方法抓包并运行 `exec send`，预期串口显示 `P5 TX PASS 128/128`，虚拟机抓到完整的 128 帧。
+
+独立硬件中断验收使用了基于 `42b7aaf` 的临时诊断镜像。接收测试暂停首次唤醒前的时钟兜底，向已阻塞的任务突发 40 帧，`RXDMT0` 中断与唤醒计数均增加 1。发送测试先占满发送环的 63 个可用描述符，再交给网卡发送，`TXQE` 中断、环满和唤醒计数均增加 1，随后发完 128 帧。
 
 ## 任务四 · 开发板双端口监听
 
-1. 双核启动后运行 `exec recv_ports &`。它同时创建两个线程，分别显示 `P5 PORT 50001 WAIT` 和 `P5 PORT 58688 WAIT`。此时可以运行 `ps` 查看两个线程的阻塞状态。
-2. 在课程工具目录执行 `sudo ./pktRxTx -m 1 -t 8000`，选板卡直连网口，再输入 `send 96`。课程工具会随机选择 TCP 目的端口。可以在虚拟机抓包，分别统计两个端口的样例数量。
-3. 每个线程核对自己收到的每帧端口并记录进度，最后应显示 `P5 PORTS PASS 50001=24 58688=24`。同一系统调用的三参数用户接口仍可接收未被其它调用取走的原始帧。四参数接口 `sys_net_recv_port` 支持端口 50001、58688 和不按端口过滤的 0。
+1. 在板上运行 `exec recv_ports &`。串口应显示 `P5 PORT 50001 WAIT` 和 `P5 PORT 58688 WAIT`。此时运行 `ps` 可查看两个监听线程的阻塞状态。
+2. 在虚拟机的课程工具里输入 `send 96`。工具会在两个 TCP 目的端口间随机分配测试帧。
+3. 两个监听线程各自核对所收帧的目的端口。串口应分别显示 `P5 PORT 50001 RX 24/24` 和 `P5 PORT 58688 RX 24/24`，最后显示 `P5 PORTS PASS 50001=24 58688=24`。
+
+临时诊断镜像还确认两个端口的监听线程各被 `RXDMT0` 唤醒一次。
 
 在本分支按下文回归 Project4 时，给 `make sd-image` 和 `make floppy` 加上 `PROJECT_IDX=4 DIR_BUILD=build/p4`，用独立目录构建和烧录 Project4 测试镜像。
 
