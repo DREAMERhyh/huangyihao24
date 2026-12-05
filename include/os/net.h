@@ -18,6 +18,6 @@ struct ethhdr {
 void net_handle_irq(void);
 int do_net_recv(void *rxbuffer, int pkt_num, int *pkt_lens);
 int do_net_send(void *txpacket, int length);
-void net_wake_rx_pollers(void);
+void net_check_rx_timeout(void);
 
 #endif  // !__INCLUDE_NET_H__

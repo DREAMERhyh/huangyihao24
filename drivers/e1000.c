@@ -114,9 +114,8 @@ static void e1000_configure_rx(void)
     rx_next = 0;
     rx_discarding = false;
     e1000_write_reg(e1000, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM |
-                    E1000_RCTL_SZ_2048 | E1000_RCTL_SECRC);
-
-    /* TODO: [p5-task4] Enable RXDMT0 Interrupt */
+                    E1000_RCTL_SZ_2048 | E1000_RCTL_SECRC | E1000_RCTL_RDMTS_HALF);
+    e1000_write_reg(e1000, E1000_IMS, E1000_IMS_RXDMT0);
 }
 
 /**
@@ -137,36 +136,41 @@ void e1000_init(void)
     e1000_configure_rx();
 }
 
-static uint8_t wait_tx_done(const volatile struct e1000_tx_desc *desc)
+/* 调用者持有 tx_lock。预留一个槽位，避免写入 TDT 后与 TDH 相等。 */
+static bool tx_has_space(void)
 {
-    const uint64_t start = get_ticks();
-    const uint64_t timeout = get_time_base() / 10 + 1;  /* 约 100 ms */
-    do {
-        local_flush_dcache();
-        uint8_t status = desc->status;
-        if (status & E1000_TXD_STAT_DD)
-            return status;
-    } while (get_ticks() - start < timeout);
-    return 0;
+    const volatile struct e1000_tx_desc *ring = tx_desc_array;
+    unsigned int next = (tx_tail + 1) % TXDESCS;
+    local_flush_dcache();
+    return (ring[tx_tail].status & E1000_TXD_STAT_DD) &&
+           (ring[next].status & E1000_TXD_STAT_DD);
 }
 
-/**
- * 从用户页表安全拷贝一帧，轮询 DD。成功返回字节数，失败返回 -1。
- **/
+bool e1000_tx_ready(void)
+{
+    spin_lock_acquire(&tx_lock);
+    bool ready = tx_has_space();
+    spin_lock_release(&tx_lock);
+    return ready;
+}
+
+/* 成功提交返回字节数，发送环满返回 0，设备或用户输入有误返回 -1。 */
 int e1000_transmit(const void *txpacket, int length)
 {
-    if (!e1000 || length < (int)sizeof(struct ethhdr) || length > TX_PKT_SIZE)
+    if (!e1000 || !txpacket || length < (int)sizeof(struct ethhdr) || length > TX_PKT_SIZE)
         return -1;
 
-    int result = -1;
+    int result = 0;
     spin_lock_acquire(&tx_lock);
 
-    /* 一次只交给 DMA 一帧。若上次等待超时，先等上次完成再推进尾指针。 */
-    unsigned int slot = tx_tail;
-    unsigned int last = (slot + TXDESCS - 1) % TXDESCS;
-    if (!wait_tx_done(&tx_desc_array[last]) ||
-        !copy_from_user(tx_pkt_buffer[slot], txpacket, (size_t)length))
+    if (!tx_has_space())
         goto out;
+
+    unsigned int slot = tx_tail;
+    if (!copy_from_user(tx_pkt_buffer[slot], txpacket, (size_t)length)) {
+        result = -1;
+        goto out;
+    }
 
     struct e1000_tx_desc *desc = &tx_desc_array[slot];
     desc->length = (uint16_t)length;
@@ -175,13 +179,20 @@ int e1000_transmit(const void *txpacket, int length)
     local_flush_dcache();
     tx_tail = (slot + 1) % TXDESCS;
     e1000_write_reg(e1000, E1000_TDT, tx_tail);
-
-    uint8_t status = wait_tx_done(desc);
-    if (status && !(status & (E1000_TXD_STAT_EC | E1000_TXD_STAT_LC | E1000_TXD_STAT_TU)))
-        result = length;
+    result = length;
 out:
     spin_lock_release(&tx_lock);
     return result;
+}
+
+bool e1000_rx_ready(void)
+{
+    spin_lock_acquire(&rx_lock);
+    const volatile struct e1000_rx_desc *desc = &rx_desc_array[rx_next];
+    local_flush_dcache();
+    bool ready = (desc->status & E1000_RXD_STAT_DD) != 0;
+    spin_lock_release(&rx_lock);
+    return ready;
 }
 
 /**

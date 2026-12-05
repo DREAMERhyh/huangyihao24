@@ -1,6 +1,6 @@
 # UCAS 操作系统研讨课 Project 5 · 设备驱动
 
-默认构建 Project5 镜像，包含 `fly`、`send`、`recv` 和 `recv2`。任务一和任务二分别通过轮询发送、接收以太网帧。
+默认构建 Project5 镜像，包含 `fly`、`send`、`recv` 和 `recv2`。任务三由网卡中断唤醒等待描述符的发送、接收任务。
 
 ## 任务一 · 开发板发包验收
 
@@ -12,8 +12,14 @@
 ## 任务二 · 开发板收包验收
 
 1. 用同一套直连网线和串口启动板卡，确认 `E1000 RX ready`。在板上执行 `exec fly &` 和 `exec recv2 -n72 -l80 -c`。`exec recv` 可做每轮 32 帧的基础检查。
-2. 从连接板卡的网口发出至少 72 帧，单播目的地址为 `00:0a:35:00:1e:53`。有课程的 `pktRxTx` 时，运行 `sudo ./pktRxTx -m 1`，按提示选中直连网卡并输入 `send 72`。
+2. 在 Linux 上运行课程工具 `sudo ./pktRxTx -m 1`，按提示选中直连网卡并输入 `send 72`。可从课程 GitLab 的 [pktRxTx 源码](http://8.152.206.202/ucas-os/os-202601-code/-/tree/21176d16a9d96f2ef6d1b441dbc7c13e6965f4bc/tools/pkt-rx-tx-master) 取得 Linux 版本，在 `pktRxTx-Linux` 目录用 `libpcap-dev` 和 `make` 编译。
 3. 核对 `recv2` 的接收字节数与帧内容。72 帧跨过 64 项接收环，等待帧到来时 `fly` 和 shell 后台任务仍可运行。
+
+## 任务三 · 开发板中断收发验收
+
+1. 双核启动后确认串口显示 `E1000 IRQ ready (PLIC ID 3)`。在板上执行 `exec fly &`、`exec recv2 -n72 -l80 -c &` 和 `ps`，观察接收任务等待期间 `fly` 仍能运行。
+2. 使用课程工具复测 `send 72`，核对总字节数和末帧。也可在板上启动 `recv2 -n1 -l80 -c` 后只发 1 帧，验证低于 `RXDMT0` 半环阈值的一帧能够交付。
+3. 在虚拟机直连网口（如 `enp0s8`）运行 `sudo tcpdump -ni enp0s8 'ether src 00:0a:35:00:1e:53 and udp dst port 50000'`，在板上执行 `exec send`，核对 128 帧。`sys_net_send` 返回已提交 DMA 的字节数，网线上实际发出的帧以抓包为准。
 
 在本分支按下文回归 Project4 时，给 `make sd-image` 和 `make floppy` 加上 `PROJECT_IDX=4 DIR_BUILD=build/p4`，用独立目录构建和烧录 Project4 测试镜像。
 

@@ -15,91 +15,47 @@
  * Spec.
  */
 
-#include <type.h>
 #include <io.h>
-#include <csr.h>
-#include <os/irq.h>
-#include <printk.h>
-
 #include <plic.h>
 
-static void *plic_regs;
+static volatile uint8_t *plic_context;
+static uint32_t ethernet_irq;
 
-static void plic_toggle(struct plic_handler *handler, int hwirq, int enable)
-{
-	uint32_t *reg = handler->enable_base + (hwirq / 32) * sizeof(uint32_t);
-	uint32_t hwirq_mask = 1 << (hwirq % 32);
-
-	if (enable)
-		writel(readl(reg) | hwirq_mask, reg);
-	else
-		writel(readl(reg) & ~hwirq_mask, reg);
-}
-
-static void plic_irq_unmask(int hwirq)
-{
-	int enable = 1;
-	writel(enable, plic_regs + PRIORITY_BASE + hwirq * PRIORITY_PER_ID);
-    struct plic_handler *handler = &plic_handlers;
-
-    if (handler->present) plic_toggle(handler, hwirq, enable);
-}
-
-/*
- * Handling an interrupt is a two-step process: first you claim the interrupt
- * by reading the claim register, then you complete the interrupt by writing
- * that source ID back to the same claim register.  This automatically enables
- * and disables the interrupt, so there's nothing else to do.
- */
 uint32_t plic_claim(void)
 {
-	struct plic_handler *handler = &plic_handlers;
-	void *claim = handler->hart_base + CONTEXT_CLAIM;
-
-	return readl(claim);
+    return plic_context ? readl(plic_context + CONTEXT_CLAIM) : 0;
 }
 
-void plic_complete(int hwirq)
+void plic_complete(uint32_t hwirq)
 {
-	struct plic_handler *handler = &plic_handlers;
-
-	writel(hwirq, handler->hart_base + CONTEXT_CLAIM);
+    /* 先完成设备侧的 ICR 应答，再通知 PLIC 结束这次中断。 */
+    mb();
+    writel(hwirq, plic_context + CONTEXT_CLAIM);
 }
 
-int plic_init(uint64_t plic_regs_addr, uint32_t nr_irqs)
+bool plic_is_ethernet_irq(uint32_t hwirq)
 {
-    plic_regs = (void *)plic_regs_addr;
+    return hwirq == ethernet_irq;
+}
 
-    struct plic_handler *handler;
-    int hwirq;
-    uint32_t threshold = 0;
+uint32_t plic_init(void *base, uint32_t nr_irqs)
+{
+    if (!base || nr_irqs < PLIC_E1000_PYNQ_IRQ || nr_irqs >= MAX_DEVICES)
+        return 0;
 
-    handler = &plic_handlers;
-    if (handler->present) {
-        printk("handler already present.\n");
-        threshold = 0xffffffff;
-        goto done;
+    /* PYNQ 沿用课程骨架的上下文 0。QEMU 使用 hart 0 的 S 态上下文 1。 */
+    bool qemu = nr_irqs >= PLIC_E1000_QEMU_IRQ;
+    unsigned int context = qemu ? 1 : 0;
+    ethernet_irq = qemu ? PLIC_E1000_QEMU_IRQ : PLIC_E1000_PYNQ_IRQ;
+    volatile uint8_t *regs = base;
+    volatile uint8_t *enable = regs + ENABLE_BASE + context * ENABLE_PER_HART;
+    plic_context = regs + CONTEXT_BASE + context * CONTEXT_PER_HART;
+
+    for (unsigned int word = 0; word <= nr_irqs / 32; ++word) {
+        uint32_t bits = word == ethernet_irq / 32 ? 1u << (ethernet_irq % 32) : 0;
+        writel(bits, enable + word * sizeof(uint32_t));
     }
-
-    handler->present     = true;
-    handler->hart_base   = plic_regs + CONTEXT_BASE;
-    handler->enable_base = plic_regs + ENABLE_BASE;
-
-done:
-    /* priority must be > threshold to trigger an interrupt */
-    writel(threshold, handler->hart_base + CONTEXT_THRESHOLD);
-    for (hwirq = 1; hwirq <= nr_irqs; hwirq++) plic_toggle(handler, hwirq, 0);
-
-	if (hwirq > PLIC_E1000_QEMU_IRQ)
-	{
-		// Set the priority for PLIC_E1000_IRQ on QEMU
-		plic_irq_unmask(PLIC_E1000_QEMU_IRQ);		
-	}
-	else
-	{
-		// Set the priority for PLIC_E1000_IRQ on PYNQ
-		plic_irq_unmask(PLIC_E1000_PYNQ_IRQ);		
-	}
-
-    return 0;
+    writel(1, regs + PRIORITY_BASE + ethernet_irq * PRIORITY_PER_ID);
+    writel(0, plic_context + CONTEXT_THRESHOLD);
+    return ethernet_irq;
 }

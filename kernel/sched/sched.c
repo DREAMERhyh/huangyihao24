@@ -185,9 +185,8 @@ static void schedule(int timer_tick)
     check_sleeping();
 
     /************************************************************/
-    /* P5 任务二用时钟节拍唤醒等包的任务，任务恢复时再读 RX 描述符。 */
     if (timer_tick)
-        net_wake_rx_pollers();
+        net_check_rx_timeout();
     /************************************************************/
 
     /* 任务1：时间片轮转（RR）。
@@ -335,7 +334,7 @@ void do_sleep(uint32_t sleep_time)
     do_block(&current_running->list, &sleep_queue);
 }
 
-void do_block(list_node_t *pcb_node, list_head *queue)
+void do_block_locked(list_node_t *pcb_node, list_head *queue)
 {
     // TODO: [p2-task2] block the pcb task into the block queue
     pcb_t *task = list_entry(pcb_node, pcb_t, list);
@@ -345,14 +344,13 @@ void do_block(list_node_t *pcb_node, list_head *queue)
     // 结点已经在阻塞队列上（唤醒者找得到本任务）。
     // 任务5：细粒度版把"置态+入队"圈进 sched_lock（跨核原子，防丢唤醒）；
     //   放锁之后才让出（do_scheduler 自己会再拿锁）。大锁版宏为空。
-    FINE_LOCK(&sched_lock);
-
     /* 已被 kill：与"置 BLOCKED/入队"放在同一临界段里判，避免检查后、
      * 入队前被另一核 do_kill 抢先（TOCTOU）。命中则放锁后让出。 */
     if (task->killed) {
         task->status = TASK_EXITED;
         FINE_UNLOCK(&sched_lock);
         do_scheduler();
+        return;
     }
 
     task->status = TASK_BLOCKED;
@@ -360,6 +358,12 @@ void do_block(list_node_t *pcb_node, list_head *queue)
     FINE_UNLOCK(&sched_lock);
 
     do_scheduler();
+}
+
+void do_block(list_node_t *pcb_node, list_head *queue)
+{
+    FINE_LOCK(&sched_lock);
+    do_block_locked(pcb_node, queue);
 }
 
 void do_unblock(list_node_t *pcb_node)

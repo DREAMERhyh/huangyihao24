@@ -198,6 +198,8 @@ void do_scheduler_tick(void);
 void do_sleep(uint32_t);
 
 void do_block(list_node_t *, list_head *queue);
+/* 调用者持有调度锁。本函数入队后放锁并调度。 */
+void do_block_locked(list_node_t *, list_head *queue);
 void do_unblock(list_node_t *);
 
 /* 任务5：接收某个 fly 进程上报的当前位置，累计它飞过的格数（调度按此挑人） */

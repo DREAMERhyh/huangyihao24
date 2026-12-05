@@ -9,6 +9,8 @@
 #include <screen.h>
 #include <os/task.h>
 #include <os/mm.h>
+#include <os/net.h>
+#include <plic.h>
 
 handler_t irq_table[IRQC_COUNT];
 handler_t exc_table[EXCC_COUNT];
@@ -60,8 +62,12 @@ void handle_irq_timer(regs_context_t *regs, uint64_t stval, uint64_t scause)
 
 void handle_irq_ext(regs_context_t *regs, uint64_t stval, uint64_t scause)
 {
-    // TODO: [p5-task4] external interrupt handler.
-    // Note: plic_claim and plic_complete will be helpful ...
+    uint32_t hwirq = plic_claim();
+    if (!hwirq)
+        return;
+    if (plic_is_ethernet_irq(hwirq))
+        net_handle_irq();
+    plic_complete(hwirq);
 }
 
 void init_exception()
@@ -80,11 +86,11 @@ void init_exception()
 
     /* TODO: [p2-task4] initialize irq_table */
     /* NOTE: handle_int, handle_other, etc.*/
-    /* 中断表同理：默认 handle_other（便于抓没实现的中断），
-     *   只给 S 态时钟中断挂上真正的处理函数。 */
+    /* S 态时钟中断和外部中断走各自的处理入口。 */
     for (int i = 0; i < IRQC_COUNT; ++i)
         irq_table[i] = handle_other;
     irq_table[IRQC_S_TIMER] = handle_irq_timer;
+    irq_table[IRQC_S_EXT] = handle_irq_ext;
 
     /* TODO: [p2-task3] set up the entrypoint of exceptions */
     setup_exception();
